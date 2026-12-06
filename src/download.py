@@ -278,8 +278,23 @@ def download_daily(codes: list[str]) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+def keep_awake() -> None:
+    """Windows 下阻止系统在下载期间自动睡眠（屏幕仍可以关）。
+
+    系统睡眠会断网，BaoStock 连接随之失效。SetThreadExecutionState 告诉 Windows
+    "这个程序在干活，别睡"，程序退出后自动失效，不改系统设置。
+    注意：笔记本合上盖子仍会按电源设置睡眠，这个管不到。
+    """
+    if sys.platform == "win32":
+        import ctypes
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+
+
 def main() -> None:
     config.RAW_DIR.mkdir(parents=True, exist_ok=True)
+    keep_awake()
 
     lg = bs.login()
     if lg.error_code != "0":
