@@ -1,0 +1,235 @@
+"""从 BaoStock 下载原始数据，存成 parquet，支持断点续传。
+
+运行方式（在仓库根目录）：
+    python src/download.py
+
+产出（都在 config.RAW_DIR = data/raw 下）：
+    trade_dates.parquet        交易日历
+    stock_basic.parquet        证券基本信息（上市日期 ipoDate、退市日期 outDate 等）
+    universe.parquet           每个月末交易日当天在市的 A 股名单（防幸存者偏差）
+    adj1/<code>.parquet        每只股票的后复权日线（算收益用）
+    adj3/<code>.parquet        每只股票的不复权日线（算市值、判断涨跌停用）
+
+原则：下载阶段只"原样保存"，不做类型转换、不做任何剔除，这些都留给 clean.py。
+"""
+
+import sys
+import time
+from pathlib import Path
+
+import baostock as bs
+import pandas as pd
+
+# src/ 下的脚本直接运行时，Python 只会把 src/ 加进搜索路径，找不到根目录的 config.py。
+# 这里把仓库根目录（本文件的上两级）加进去。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import config  # noqa: E402
+
+# 失败后最多重试几次；每次重试前重新登录，应对 BaoStock 连接断开
+MAX_RETRY = 3
+# 每次请求之间停一小会儿，对免费服务器友好一点，也降低被断连的概率
+SLEEP_SECONDS = 0.05
+
+
+# ---------------------------------------------------------------------------
+# 通用工具
+# ---------------------------------------------------------------------------
+def result_to_df(rs) -> pd.DataFrame:
+    """把 BaoStock 的查询结果逐行读成 DataFrame。
+
+    不用 rs.get_data()：它在结果超过 2000 行（一页）时会调用 DataFrame.append，
+    pandas 2.0 起这个方法已删除，会直接报 AttributeError。
+    rs.next() 会自动翻页，所以逐行读不受 2000 行限制。
+    """
+    if rs.error_code != "0":
+        raise RuntimeError(f"BaoStock 返回错误 {rs.error_code}: {rs.error_msg}")
+    rows = []
+    while rs.next():
+        rows.append(rs.get_row_data())
+    # 翻页过程中也可能出错，读完再检查一次
+    if rs.error_code != "0":
+        raise RuntimeError(f"BaoStock 翻页出错 {rs.error_code}: {rs.error_msg}")
+    # 即使 0 行也保留列名，方便后面统一处理
+    return pd.DataFrame(rows, columns=rs.fields)
+
+
+def save_parquet(df: pd.DataFrame, path: Path) -> None:
+    """先写临时文件，写完再改名，保证磁盘上不会出现写了一半的文件。
+
+    断点续传靠"文件存在就跳过"来判断；如果直接写 path 时程序被中断，
+    会留下一个残缺文件，下次运行会被误认为已完成。
+    replace 在同一个磁盘上是原子操作：要么完全是旧状态，要么完全是新文件。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_parquet(tmp, index=False)
+    tmp.replace(path)
+
+
+def query_with_retry(query_func, *args, **kwargs) -> pd.DataFrame:
+    """调用一个 BaoStock 查询函数，失败则重新登录后重试。"""
+    for attempt in range(1, MAX_RETRY + 1):
+        try:
+            rs = query_func(*args, **kwargs)
+            df = result_to_df(rs)
+            time.sleep(SLEEP_SECONDS)
+            return df
+        except Exception as e:  # 网络中断、服务器报错等都在这里处理
+            print(f"  第 {attempt} 次失败：{e}")
+            if attempt == MAX_RETRY:
+                raise
+            time.sleep(2 * attempt)  # 失败越多等得越久
+            bs.logout()
+            bs.login()
+
+
+# ---------------------------------------------------------------------------
+# 1. 交易日历
+# ---------------------------------------------------------------------------
+def download_trade_dates() -> pd.DataFrame:
+    path = config.RAW_DIR / "trade_dates.parquet"
+    if path.exists():
+        return pd.read_parquet(path)
+    print("下载交易日历 ...")
+    df = query_with_retry(
+        bs.query_trade_dates,
+        start_date=config.DOWNLOAD_START_DATE,
+        end_date=config.END_DATE,
+    )
+    save_parquet(df, path)
+    return df
+
+
+def month_end_trading_days(trade_dates: pd.DataFrame) -> list[str]:
+    """从交易日历中取出样本区间内每个月的最后一个交易日。"""
+    td = trade_dates[trade_dates["is_trading_day"] == "1"].copy()
+    td["date"] = pd.to_datetime(td["calendar_date"])
+    td = td[(td["date"] >= config.START_DATE) & (td["date"] <= config.END_DATE)]
+    # 按"年-月"分组，每组取日期最大的一天，就是该月最后一个交易日
+    month_ends = td.groupby(td["date"].dt.to_period("M"))["date"].max()
+    return month_ends.dt.strftime("%Y-%m-%d").tolist()
+
+
+# ---------------------------------------------------------------------------
+# 2. 证券基本信息
+# ---------------------------------------------------------------------------
+def download_stock_basic() -> pd.DataFrame:
+    """包含 code, code_name, ipoDate, outDate, type, status。
+
+    clean.py 用 ipoDate 判断"上市满 365 天"。这张表里的 status 是现在的状态，
+    只能用 ipoDate/outDate 这类固定日期，不能用它判断历史上某天是否在市。
+    """
+    path = config.RAW_DIR / "stock_basic.parquet"
+    if path.exists():
+        return pd.read_parquet(path)
+    print("下载证券基本信息 ...")
+    df = query_with_retry(bs.query_stock_basic)
+    save_parquet(df, path)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# 3. 每个月末的在市股票名单
+# ---------------------------------------------------------------------------
+def download_universe(month_ends: list[str]) -> pd.DataFrame:
+    """对每个月末交易日调用 query_all_stock(day)，拼成一张长表。
+
+    为什么不用"今天的股票列表"：2017–2025 年间退市的股票今天已经查不到，
+    只用今天的名单等于提前知道了谁会活下来，这就是幸存者偏差。
+    按当时的日期取名单，退市股在它还在市的那些月份都会出现。
+
+    每个月存一个小文件，中断后已完成的月份不会重复下载。
+    """
+    month_dir = config.RAW_DIR / "universe_by_month"
+    for i, day in enumerate(month_ends, 1):
+        path = month_dir / f"{day}.parquet"
+        if path.exists():
+            continue
+        print(f"在市名单 [{i}/{len(month_ends)}] {day}")
+        df = query_with_retry(bs.query_all_stock, day=day)
+        if df.empty:
+            # 正常的交易日不应该为空，空的话多半是服务器问题，不保存，下次重试
+            print(f"  警告：{day} 返回空名单，跳过，下次运行会重试")
+            continue
+        df.insert(0, "date", day)
+        save_parquet(df, path)
+
+    # 合并所有月份，只保留 A 股（去掉指数等）
+    files = sorted(month_dir.glob("*.parquet"))
+    universe = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    universe = universe[universe["code"].str.startswith(config.A_SHARE_PREFIXES)]
+    save_parquet(universe, config.RAW_DIR / "universe.parquet")
+    print(f"在市名单：{len(files)} 个月，{universe['code'].nunique()} 只不同的 A 股")
+    return universe
+
+
+# ---------------------------------------------------------------------------
+# 4. 每只股票的日线
+# ---------------------------------------------------------------------------
+def download_daily(codes: list[str]) -> list[tuple[str, str]]:
+    """逐只股票、逐种复权口径下载日线。返回失败的 (code, adjustflag) 列表。"""
+    tasks = [(code, flag)
+             for code in codes
+             for flag in (config.ADJUST_FOR_RETURN, config.ADJUST_FOR_PRICE)]
+    failed = []
+    for i, (code, flag) in enumerate(tasks, 1):
+        path = config.RAW_DIR / f"adj{flag}" / f"{code}.parquet"
+        if path.exists():  # 断点续传：已下载的直接跳过
+            continue
+        try:
+            df = query_with_retry(
+                bs.query_history_k_data_plus,
+                code,
+                config.DAILY_FIELDS,
+                start_date=config.DOWNLOAD_START_DATE,
+                end_date=config.END_DATE,
+                frequency="d",
+                adjustflag=flag,
+            )
+            # 0 行也保存：说明这只股票在区间内确实没有数据，下次不必再查
+            save_parquet(df, path)
+        except Exception as e:
+            # 一只失败不让整个程序停下，记下来最后统一报告
+            print(f"  放弃 {code} adj{flag}：{e}")
+            failed.append((code, flag))
+        if i % 100 == 0:
+            print(f"日线进度 {i}/{len(tasks)}")
+    return failed
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+def main() -> None:
+    config.RAW_DIR.mkdir(parents=True, exist_ok=True)
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        raise RuntimeError(f"登录失败：{lg.error_msg}")
+    try:  # 无论中间是否报错，finally 都会执行 logout
+        trade_dates = download_trade_dates()
+        month_ends = month_end_trading_days(trade_dates)
+        print(f"样本区间内共 {len(month_ends)} 个月末交易日")
+
+        download_stock_basic()
+        universe = download_universe(month_ends)
+
+        codes = sorted(universe["code"].unique())
+        if config.DEBUG_N_STOCKS is not None:
+            codes = codes[: config.DEBUG_N_STOCKS]
+            print(f"调试模式：只下载前 {len(codes)} 只股票")
+
+        failed = download_daily(codes)
+    finally:
+        bs.logout()
+
+    if failed:
+        print(f"\n共 {len(failed)} 个任务失败，重新运行本脚本会只补这些：")
+        for code, flag in failed:
+            print(f"  {code} adj{flag}")
+    else:
+        print("\n全部下载完成")
+
+
+if __name__ == "__main__":
+    main()
