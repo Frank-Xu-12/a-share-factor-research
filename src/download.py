@@ -13,6 +13,7 @@
 原则：下载阶段只"原样保存"，不做类型转换、不做任何剔除，这些都留给 clean.py。
 """
 
+import socket
 import sys
 import time
 from pathlib import Path
@@ -24,6 +25,12 @@ import pandas as pd
 # 这里把仓库根目录（本文件的上两级）加进去。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config  # noqa: E402
+
+# BaoStock 的底层 socket 没有设置超时：服务器不回包时程序会永远卡住，也不会报错。
+# 设置全局默认超时后，之后创建的 socket（包括 bs.login() 建立的连接）等待超过
+# 这么多秒就抛出超时异常，BaoStock 返回错误码，我们的重试逻辑就能接手。
+SOCKET_TIMEOUT_SECONDS = 30
+socket.setdefaulttimeout(SOCKET_TIMEOUT_SECONDS)
 
 # 失败后最多重试几次；每次重试前重新登录，应对 BaoStock 连接断开
 MAX_RETRY = 3
@@ -79,8 +86,11 @@ def query_with_retry(query_func, *args, **kwargs) -> pd.DataFrame:
             if attempt == MAX_RETRY:
                 raise
             time.sleep(2 * attempt)  # 失败越多等得越久
-            bs.logout()
-            bs.login()
+            try:
+                bs.logout()  # 旧连接可能已经断了，退出失败也无所谓
+            except Exception:
+                pass
+            bs.login()  # login 会新建一条 socket 连接
 
 
 # ---------------------------------------------------------------------------
@@ -90,12 +100,16 @@ def download_trade_dates() -> pd.DataFrame:
     path = config.RAW_DIR / "trade_dates.parquet"
     if path.exists():
         return pd.read_parquet(path)
-    print("下载交易日历 ...")
-    df = query_with_retry(
-        bs.query_trade_dates,
-        start_date=config.DOWNLOAD_START_DATE,
-        end_date=config.END_DATE,
-    )
+    # 按年分段查询：每段不到 400 行，不会触发翻页，单次请求也更轻
+    start_year = int(config.DOWNLOAD_START_DATE[:4])
+    end_year = int(config.END_DATE[:4])
+    parts = []
+    for year in range(start_year, end_year + 1):
+        start = max(f"{year}-01-01", config.DOWNLOAD_START_DATE)
+        end = min(f"{year}-12-31", config.END_DATE)
+        print(f"下载交易日历 {year} ...")
+        parts.append(query_with_retry(bs.query_trade_dates, start_date=start, end_date=end))
+    df = pd.concat(parts, ignore_index=True)
     save_parquet(df, path)
     return df
 
