@@ -7,8 +7,16 @@
     trade_dates.parquet        交易日历
     stock_basic.parquet        证券基本信息（上市日期 ipoDate、退市日期 outDate 等）
     universe.parquet           每个月末交易日当天在市的 A 股名单（防幸存者偏差）
-    adj1/<code>.parquet        每只股票的后复权日线（算收益用）
-    adj3/<code>.parquet        每只股票的不复权日线（算市值、判断涨跌停用）
+    daily_by_date/<日期>.parquet  每个交易日全市场的不复权日线（一天一个文件）
+
+日线为什么按日期下载、只下不复权：
+    逐只股票下载（每只 10 年 × 两种复权）在 BaoStock 服务器上每次要 35~120 秒，
+    5000 多只股票 × 2 要一百多个小时，而且大量超时。
+    query_daily_history_k_AStock(date) 一次返回某天全市场所有股票，40 秒左右，
+    2015-12 到 2025-12 约 2450 个交易日，二十几个小时可以下完。
+    它只有不复权价格，但收益率不需要后复权：日收益 = close / preclose - 1，
+    BaoStock 的 preclose 在除权除息日已经是除权参考价，连乘结果和后复权价格的涨幅
+    完全一致（已用 sh.600000 的 2024 年数据核对：两者都是 0.616305）。
 
 原则：下载阶段只"原样保存"，不做类型转换、不做任何剔除，这些都留给 clean.py。
 """
@@ -30,7 +38,8 @@ import config  # noqa: E402
 # BaoStock 的底层 socket 没有设置超时：服务器不回包时程序会永远卡住，也不会报错。
 # 设置全局默认超时后，之后创建的 socket（包括 bs.login() 建立的连接）等待超过
 # 这么多秒就抛出超时异常，BaoStock 返回错误码，我们的重试逻辑就能接手。
-SOCKET_TIMEOUT_SECONDS = 60  # query_all_stock 一次返回几千行，服务器有时很慢
+# 服务器算完才开始回包：按日全市场查询通常 20~55 秒，慢的时候超过 60 秒，所以给到 150 秒
+SOCKET_TIMEOUT_SECONDS = 150
 socket.setdefaulttimeout(SOCKET_TIMEOUT_SECONDS)
 
 
@@ -47,14 +56,35 @@ import baostock.common.contants as bs_cons  # noqa: E402
 import baostock.common.context as bs_context  # noqa: E402
 import baostock.util.socketutil as bs_socketutil  # noqa: E402
 
-MAX_REQUEST_SECONDS = 120
+MAX_REQUEST_SECONDS = 240
 END_MARK = b"<![CDATA[]]>\n"  # BaoStock 每条消息的结束标记
+
+# 网络失败计数。result_to_df 用它发现"翻页失败"（见 result_to_df 的说明）
+SEND_FAILURES = 0
+
+
+def drop_connection() -> None:
+    """关掉当前连接。
+
+    请求超时后服务器迟早还会把那次的回包发过来。如果继续用这条连接，
+    下一个请求会先读到上一个请求的数据（实测出现过解码乱码），甚至可能把别的股票的数据
+    当成这次的结果。所以一旦出错就把连接扔掉，之后的请求直接失败，由重试逻辑重新登录。
+    """
+    conn = getattr(bs_context, "default_socket", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    setattr(bs_context, "default_socket", None)
 
 
 def safe_send_msg(msg):
+    global SEND_FAILURES
     try:
         conn = getattr(bs_context, "default_socket", None)
         if conn is None:
+            SEND_FAILURES += 1
             return None
         conn.send(bytes(msg + "\n", encoding="utf-8"))
         receive = b""
@@ -77,6 +107,8 @@ def safe_send_msg(msg):
     except Exception as ex:
         # 返回 None，BaoStock 会把它变成错误码 10002007，由 query_with_retry 重试
         print(f"  网络异常：{ex}")
+        SEND_FAILURES += 1
+        drop_connection()
         return None
 
 
@@ -97,15 +129,23 @@ def result_to_df(rs) -> pd.DataFrame:
     不用 rs.get_data()：它在结果超过 2000 行（一页）时会调用 DataFrame.append，
     pandas 2.0 起这个方法已删除，会直接报 AttributeError。
     rs.next() 会自动翻页，所以逐行读不受 2000 行限制。
+
+    坑：rs.next() 请求下一页时如果网络出错，它只是返回 False，不设置任何错误码，
+    看起来就像"数据读完了"。结果会被截断在 2000 行的整数倍，而且被当成完整结果保存
+    （旧版本就这样存下了 3 个只有 2000 行的残缺文件）。
+    所以读之前记下网络失败次数，读完如果次数变了，就说明中途断过，按失败处理。
     """
     if rs.error_code != "0":
         raise RuntimeError(f"BaoStock 返回错误 {rs.error_code}: {rs.error_msg}")
+    failures_before = SEND_FAILURES
     rows = []
     while rs.next():
         rows.append(rs.get_row_data())
     # 翻页过程中也可能出错，读完再检查一次
     if rs.error_code != "0":
         raise RuntimeError(f"BaoStock 翻页出错 {rs.error_code}: {rs.error_msg}")
+    if SEND_FAILURES != failures_before:
+        raise RuntimeError(f"翻页时网络中断，只读到 {len(rows)} 行，结果不完整")
     # 即使 0 行也保留列名，方便后面统一处理
     return pd.DataFrame(rows, columns=rs.fields)
 
@@ -135,7 +175,7 @@ def query_with_retry(query_func, *args, **kwargs) -> pd.DataFrame:
             print(f"  第 {attempt} 次失败：{e}")
             if attempt == MAX_RETRY:
                 raise
-            time.sleep(5 * 2 ** (attempt - 1))  # 依次等 5、10 秒，给服务器缓一缓
+            time.sleep(10 * 3 ** (attempt - 1))  # 依次等 10、30 秒，给服务器缓一缓
             try:
                 bs.logout()  # 旧连接可能已经断了，退出失败也无所谓
             except Exception:
@@ -242,36 +282,49 @@ def download_universe(month_ends: list[str]) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# 4. 每只股票的日线
+# 4. 每个交易日全市场的日线
 # ---------------------------------------------------------------------------
-def download_daily(codes: list[str]) -> list[tuple[str, str]]:
-    """逐只股票、逐种复权口径下载日线。返回失败的 (code, adjustflag) 列表。"""
-    tasks = [(code, flag)
-             for code in codes
-             for flag in (config.ADJUST_FOR_RETURN, config.ADJUST_FOR_PRICE)]
+def download_trading_days(trade_dates: pd.DataFrame) -> list[str]:
+    """下载区间（含预热期）内的全部交易日。"""
+    td = trade_dates[trade_dates["is_trading_day"] == "1"]["calendar_date"]
+    td = td[(td >= config.DOWNLOAD_START_DATE) & (td <= config.END_DATE)]
+    return sorted(td.tolist())
+
+
+def download_daily_by_date(days: list[str]) -> list[str]:
+    """每个交易日一次请求，拿当天全市场的不复权日线。返回失败的日期列表。
+
+    每天存一个文件，断点续传：已存在的日期直接跳过。
+    """
+    day_dir = config.RAW_DIR / "daily_by_date"
+    todo = [d for d in days if not (day_dir / f"{d}.parquet").exists()]
+    print(f"日线：共 {len(days)} 个交易日，已完成 {len(days) - len(todo)}，还剩 {len(todo)}")
+    expected_cols = config.DAILY_FIELDS.split(",")
     failed = []
-    for i, (code, flag) in enumerate(tasks, 1):
-        path = config.RAW_DIR / f"adj{flag}" / f"{code}.parquet"
-        if path.exists():  # 断点续传：已下载的直接跳过
-            continue
+    t_start = time.time()
+    for i, day in enumerate(todo, 1):
+        t0 = time.time()
         try:
-            df = query_with_retry(
-                bs.query_history_k_data_plus,
-                code,
-                config.DAILY_FIELDS,
-                start_date=config.DOWNLOAD_START_DATE,
-                end_date=config.END_DATE,
-                frequency="d",
-                adjustflag=flag,
-            )
-            # 0 行也保存：说明这只股票在区间内确实没有数据，下次不必再查
-            save_parquet(df, path)
+            df = query_with_retry(bs.query_daily_history_k_AStock, date=day)
         except Exception as e:
-            # 一只失败不让整个程序停下，记下来最后统一报告
-            print(f"  放弃 {code} adj{flag}：{e}")
-            failed.append((code, flag))
-        if i % 100 == 0:
-            print(f"日线进度 {i}/{len(tasks)}")
+            # 一天失败不让整个程序停下，记下来最后统一报告，重新运行会补
+            print(f"  放弃 {day}：{e}")
+            failed.append(day)
+            continue
+        if df.empty:
+            # 交易日不应该为空，空的话多半是服务器问题，不保存，下次重试
+            print(f"  警告：{day} 返回 0 行，跳过，下次运行会重试")
+            failed.append(day)
+            continue
+        if list(df.columns) != expected_cols:
+            # 字段和 config.DAILY_FIELDS 不一致就停下，免得存下一堆格式不对的文件
+            raise RuntimeError(f"{day} 返回的字段和预期不同：{list(df.columns)}")
+        save_parquet(df, day_dir / f"{day}.parquet")
+        # 按目前的平均速度估算剩余时间
+        avg = (time.time() - t_start) / i
+        left_h = avg * (len(todo) - i) / 3600
+        print(f"日线 [{i}/{len(todo)}] {day}：{len(df)} 行，{time.time() - t0:.0f} 秒，"
+              f"预计还要 {left_h:.1f} 小时")
     return failed
 
 
@@ -305,21 +358,17 @@ def main() -> None:
         print(f"样本区间内共 {len(month_ends)} 个月末交易日")
 
         download_stock_basic()
-        universe = download_universe(month_ends)
+        download_universe(month_ends)
 
-        codes = sorted(universe["code"].unique())
-        if config.DEBUG_N_STOCKS is not None:
-            codes = codes[: config.DEBUG_N_STOCKS]
-            print(f"调试模式：只下载前 {len(codes)} 只股票")
-
-        failed = download_daily(codes)
+        failed = download_daily_by_date(download_trading_days(trade_dates))
     finally:
-        bs.logout()
+        try:
+            bs.logout()
+        except Exception:
+            pass
 
     if failed:
-        print(f"\n共 {len(failed)} 个任务失败，重新运行本脚本会只补这些：")
-        for code, flag in failed:
-            print(f"  {code} adj{flag}")
+        print(f"\n共 {len(failed)} 个交易日失败，重新运行本脚本会只补这些：{failed}")
     else:
         print("\n全部下载完成")
 
