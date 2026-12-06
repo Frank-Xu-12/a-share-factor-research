@@ -17,12 +17,18 @@ import baostock as bs  # noqa: E402
 bs.login()
 try:
     # 1. 一次请求拿某天全市场：看历史能回溯多早、多快、是哪种复权
-    for day in ["2015-12-01", "2017-03-31", "2021-06-30", "2025-12-31"]:
+    #    从近到远测，每个日期单独捕获错误，一个失败不影响其他
+    for day in ["2026-02-04", "2025-12-31", "2021-06-30", "2017-03-31", "2015-12-01"]:
         t0 = time.time()
-        df = download.result_to_df(bs.query_daily_history_k_AStock(date=day))
-        cost = time.time() - t0
+        try:
+            df = download.result_to_df(bs.query_daily_history_k_AStock(date=day))
+        except Exception as e:
+            print(f"{day}: 失败（{time.time() - t0:.0f} 秒）{e}")
+            bs.logout()
+            bs.login()  # 失败后连接可能已坏，换一条新连接
+            continue
         adj = df["adjustflag"].unique().tolist() if "adjustflag" in df else None
-        print(f"{day}: {len(df)} 行, 用时 {cost:.1f} 秒, adjustflag={adj}")
+        print(f"{day}: {len(df)} 行, 用时 {time.time() - t0:.1f} 秒, adjustflag={adj}")
         if day == "2021-06-30":
             print(df[df["code"] == "sh.600000"].T)
 
