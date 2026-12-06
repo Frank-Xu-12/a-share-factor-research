@@ -16,6 +16,7 @@
 import socket
 import sys
 import time
+import zlib
 from pathlib import Path
 
 import baostock as bs
@@ -31,6 +32,55 @@ import config  # noqa: E402
 # 这么多秒就抛出超时异常，BaoStock 返回错误码，我们的重试逻辑就能接手。
 SOCKET_TIMEOUT_SECONDS = 60  # query_all_stock 一次返回几千行，服务器有时很慢
 socket.setdefaulttimeout(SOCKET_TIMEOUT_SECONDS)
+
+
+
+# ---------------------------------------------------------------------------
+# 修补 BaoStock 的 send_msg
+# ---------------------------------------------------------------------------
+# 原版 baostock.util.socketutil.send_msg 用 while True 循环 recv，直到读到结束标记。
+# 如果服务器中途关闭连接，recv 会一直返回空字节 b""，循环永远读不到结束标记，
+# 程序就卡死在那里（不是在等网络，所以上面的 socket 超时也救不了）。
+# 这里写一个修正版：读到空字节就判定连接已断，另外整次请求最多等 MAX_REQUEST_SECONDS 秒。
+# BaoStock 所有模块都通过 sock.send_msg(...) 调用它，替换模块属性即可全局生效。
+import baostock.common.contants as bs_cons  # noqa: E402
+import baostock.common.context as bs_context  # noqa: E402
+import baostock.util.socketutil as bs_socketutil  # noqa: E402
+
+MAX_REQUEST_SECONDS = 120
+END_MARK = b"<![CDATA[]]>\n"  # BaoStock 每条消息的结束标记
+
+
+def safe_send_msg(msg):
+    try:
+        conn = getattr(bs_context, "default_socket", None)
+        if conn is None:
+            return None
+        conn.send(bytes(msg + "\n", encoding="utf-8"))
+        receive = b""
+        deadline = time.monotonic() + MAX_REQUEST_SECONDS
+        while not receive.endswith(END_MARK):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"整次请求超过 {MAX_REQUEST_SECONDS} 秒")
+            chunk = conn.recv(8192)
+            if chunk == b"":
+                raise ConnectionError("服务器关闭了连接")
+            receive += chunk
+        # 以下解析逻辑与原版一致
+        head_str = receive[: bs_cons.MESSAGE_HEADER_LENGTH].decode()
+        head_arr = head_str.split(bs_cons.MESSAGE_SPLIT)
+        if head_arr[1] in bs_cons.COMPRESSED_MESSAGE_TYPE_TUPLE:
+            body_len = int(head_arr[2])
+            body = receive[bs_cons.MESSAGE_HEADER_LENGTH: bs_cons.MESSAGE_HEADER_LENGTH + body_len]
+            return head_str + zlib.decompress(body).decode()
+        return receive.decode()
+    except Exception as ex:
+        # 返回 None，BaoStock 会把它变成错误码 10002007，由 query_with_retry 重试
+        print(f"  网络异常：{ex}")
+        return None
+
+
+bs_socketutil.send_msg = safe_send_msg
 
 # 失败后最多重试几次；每次重试前重新登录，应对 BaoStock 连接断开
 MAX_RETRY = 3
