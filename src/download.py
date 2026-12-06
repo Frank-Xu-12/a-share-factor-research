@@ -29,7 +29,7 @@ import config  # noqa: E402
 # BaoStock 的底层 socket 没有设置超时：服务器不回包时程序会永远卡住，也不会报错。
 # 设置全局默认超时后，之后创建的 socket（包括 bs.login() 建立的连接）等待超过
 # 这么多秒就抛出超时异常，BaoStock 返回错误码，我们的重试逻辑就能接手。
-SOCKET_TIMEOUT_SECONDS = 30
+SOCKET_TIMEOUT_SECONDS = 60  # query_all_stock 一次返回几千行，服务器有时很慢
 socket.setdefaulttimeout(SOCKET_TIMEOUT_SECONDS)
 
 # 失败后最多重试几次；每次重试前重新登录，应对 BaoStock 连接断开
@@ -85,7 +85,7 @@ def query_with_retry(query_func, *args, **kwargs) -> pd.DataFrame:
             print(f"  第 {attempt} 次失败：{e}")
             if attempt == MAX_RETRY:
                 raise
-            time.sleep(2 * attempt)  # 失败越多等得越久
+            time.sleep(5 * 2 ** (attempt - 1))  # 依次等 5、10 秒，给服务器缓一缓
             try:
                 bs.logout()  # 旧连接可能已经断了，退出失败也无所谓
             except Exception:
@@ -160,13 +160,27 @@ def download_universe(month_ends: list[str]) -> pd.DataFrame:
         if path.exists():
             continue
         print(f"在市名单 [{i}/{len(month_ends)}] {day}")
-        df = query_with_retry(bs.query_all_stock, day=day)
+        try:
+            df = query_with_retry(bs.query_all_stock, day=day)
+        except Exception as e:
+            # 某个月一直失败就先跳过，继续下一个月；最后统一检查缺了哪些月
+            print(f"  放弃 {day}：{e}")
+            continue
         if df.empty:
             # 正常的交易日不应该为空，空的话多半是服务器问题，不保存，下次重试
             print(f"  警告：{day} 返回空名单，跳过，下次运行会重试")
             continue
         df.insert(0, "date", day)
         save_parquet(df, path)
+
+    # 名单缺月份时不能继续：缺的那个月里上市又退市的股票会被漏掉，
+    # 那就又回到幸存者偏差了。所以直接停下，让用户重新运行补齐。
+    missing = [d for d in month_ends if not (month_dir / f"{d}.parquet").exists()]
+    if missing:
+        raise SystemExit(
+            f"\n还有 {len(missing)} 个月的在市名单没下载成功：{missing}\n"
+            "已完成的月份都保存了，过几分钟重新运行本脚本即可补齐。"
+        )
 
     # 合并所有月份，只保留 A 股（去掉指数等）
     files = sorted(month_dir.glob("*.parquet"))
