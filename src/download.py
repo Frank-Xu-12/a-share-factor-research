@@ -118,6 +118,11 @@ bs_socketutil.send_msg = safe_send_msg
 MAX_RETRY = 3
 # 每次请求之间停一小会儿，对免费服务器友好一点，也降低被断连的概率
 SLEEP_SECONDS = 0.05
+# 日线连续失败这么多天，就认为是断网/服务器宕机，暂停 OUTAGE_PAUSE_SECONDS 秒再继续
+MAX_CONSECUTIVE_FAIL = 3
+OUTAGE_PAUSE_SECONDS = 600
+# 第一遍下完后，失败的日期自动再补跑几轮（每轮之间暂停 OUTAGE_PAUSE_SECONDS）
+RETRY_ROUNDS = 3
 
 
 # ---------------------------------------------------------------------------
@@ -176,11 +181,23 @@ def query_with_retry(query_func, *args, **kwargs) -> pd.DataFrame:
             if attempt == MAX_RETRY:
                 raise
             time.sleep(10 * 3 ** (attempt - 1))  # 依次等 10、30 秒，给服务器缓一缓
-            try:
-                bs.logout()  # 旧连接可能已经断了，退出失败也无所谓
-            except Exception:
-                pass
-            bs.login()  # login 会新建一条 socket 连接
+            relogin()
+
+
+def relogin() -> None:
+    """扔掉旧连接，重新登录（login 会新建一条 socket 连接）。"""
+    try:
+        bs.logout()  # 旧连接可能已经断了，退出失败也无所谓
+    except Exception:
+        pass
+    drop_connection()
+    try:
+        lg = bs.login()
+        if lg.error_code != "0":
+            # 登录失败不抛异常：之后的请求会失败，由重试和暂停逻辑接手
+            print(f"  重新登录失败：{lg.error_msg}")
+    except Exception as e:
+        print(f"  重新登录失败：{e}")
 
 
 # ---------------------------------------------------------------------------
@@ -301,21 +318,33 @@ def download_daily_by_date(days: list[str]) -> list[str]:
     print(f"日线：共 {len(days)} 个交易日，已完成 {len(days) - len(todo)}，还剩 {len(todo)}")
     expected_cols = config.DAILY_FIELDS.split(",")
     failed = []
+    consecutive_fail = 0  # 连续失败的天数
     t_start = time.time()
     for i, day in enumerate(todo, 1):
+        # 连续好几天都失败，多半是断网、电脑睡眠或服务器宕机，而不是这几天的数据有问题。
+        # 旧版本这时会一路"放弃"下去，几分钟内把剩下的几千天全部标成失败后退出。
+        # 现在先停下来等一会儿再继续，网络恢复后自然接着下。
+        if consecutive_fail >= MAX_CONSECUTIVE_FAIL:
+            print(f"  连续 {consecutive_fail} 天失败，暂停 {OUTAGE_PAUSE_SECONDS // 60} 分钟等网络恢复 ...")
+            time.sleep(OUTAGE_PAUSE_SECONDS)
+            relogin()
+            consecutive_fail = 0
         t0 = time.time()
         try:
             df = query_with_retry(bs.query_daily_history_k_AStock, date=day)
         except Exception as e:
-            # 一天失败不让整个程序停下，记下来最后统一报告，重新运行会补
+            # 一天失败不让整个程序停下，记下来最后统一补跑
             print(f"  放弃 {day}：{e}")
             failed.append(day)
+            consecutive_fail += 1
             continue
         if df.empty:
             # 交易日不应该为空，空的话多半是服务器问题，不保存，下次重试
             print(f"  警告：{day} 返回 0 行，跳过，下次运行会重试")
             failed.append(day)
+            consecutive_fail += 1
             continue
+        consecutive_fail = 0
         if list(df.columns) != expected_cols:
             # 字段和 config.DAILY_FIELDS 不一致就停下，免得存下一堆格式不对的文件
             raise RuntimeError(f"{day} 返回的字段和预期不同：{list(df.columns)}")
@@ -360,7 +389,16 @@ def main() -> None:
         download_stock_basic()
         download_universe(month_ends)
 
-        failed = download_daily_by_date(download_trading_days(trade_dates))
+        days = download_trading_days(trade_dates)
+        failed = download_daily_by_date(days)
+        # 失败的日期自动补跑几轮，不用人回来手动重新运行
+        for round_no in range(1, RETRY_ROUNDS + 1):
+            if not failed:
+                break
+            print(f"\n{len(failed)} 个交易日失败，{OUTAGE_PAUSE_SECONDS // 60} 分钟后第 {round_no} 轮补跑 ...")
+            time.sleep(OUTAGE_PAUSE_SECONDS)
+            relogin()
+            failed = download_daily_by_date(days)  # 已存在的文件会跳过，只补失败的
     finally:
         try:
             bs.logout()
