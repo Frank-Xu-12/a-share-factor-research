@@ -1,0 +1,140 @@
+"""用一份手工构造的小数据集测试 quality.py：故意埋入已知问题，看每项检查能否抓到。
+
+运行（在仓库根目录）：
+    python tests/test_quality.py
+不需要网络，也不需要真实数据；数据写在临时目录里，跑完自动删除。
+"""
+
+import sys
+import tempfile
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+import quality  # noqa: E402
+
+COLS = quality.DAILY_COLS
+DAYS = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05",
+        "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-31"]
+MONTH_ENDS = ["2024-01-31"]
+
+
+def row(date, code, close, preclose, volume=1000, tradestatus=1, isST=0,
+        high=None, low=None, open_=None, amount=None, turn=1.0, pct=None):
+    """造一行 BaoStock 格式的日线：所有值都是字符串，空值是 ""。"""
+    open_ = preclose if open_ is None else open_
+    high = max(open_, close) if high is None else high
+    low = min(open_, close) if low is None else low
+    if amount is None:
+        amount = volume * (high + low) / 2
+    pct = (close / preclose - 1) * 100 if pct is None else pct
+    vals = dict(date=date, code=code, open=open_, high=high, low=low, close=close,
+                preclose=preclose, volume=volume, amount=amount, adjustflag=3, turn=turn,
+                tradestatus=tradestatus, pctChg=pct, peTTM="", pbMRQ="", psTTM="",
+                pcfNcfTTM="", isST=isST)
+    return {k: (v if isinstance(v, str) else (f"{v:.6f}" if isinstance(v, float) else str(v)))
+            for k, v in vals.items()}
+
+
+def build(raw: Path) -> None:
+    rows = []
+    # sh.600036：正常股票，01-05 除息（preclose 9.9 < 上一日收盘 10）
+    closes = [10, 10, 10, 10, 10.2, 10.3, 10.3, 10.4]
+    prev = 10.0
+    for i, (d, c) in enumerate(zip(DAYS, closes)):
+        pc = 9.9 if d == "2024-01-05" else prev
+        rows.append(row(d, "sh.600036", float(c), pc))
+        prev = float(c)
+    # sz.000002：01-04 起停牌，其中 01-05 停牌却有成交量（C11），01-08 复牌首日涨 30%（C19 复牌首日）
+    prev = 20.0
+    for d in DAYS:
+        if d in ("2024-01-04", "2024-01-05"):
+            rows.append(row(d, "sz.000002", prev, prev, volume=500 if d == "2024-01-05" else 0,
+                            tradestatus=0, turn=0.0, amount=0.0, pct=0.0))
+            continue
+        c = prev * 1.3 if d == "2024-01-08" else prev
+        rows.append(row(d, "sz.000002", round(c, 2), prev))
+        prev = round(c, 2)
+    # sh.689009：CDR（C06）
+    for d in DAYS:
+        rows.append(row(d, "sh.689009", 50.0, 50.0))
+    # sz.300001：01-08 high<low（C10）；01-09 正常交易却无量（C12）；01-03 涨 25% 未解释（C19）
+    prev = 30.0
+    for d in DAYS:
+        if d == "2024-01-08":
+            rows.append(row(d, "sz.300001", prev, prev, high=prev - 1, low=prev + 1))
+            continue
+        if d == "2024-01-09":
+            rows.append(row(d, "sz.300001", prev, prev, volume=0, amount=0.0, turn=0.0))
+            continue
+        c = round(prev * 1.25, 2) if d == "2024-01-03" else prev
+        rows.append(row(d, "sz.300001", c, prev))
+        prev = c
+    # sh.600999：outDate 是 01-05，但 01-08 还有一行（C22）；01-31 在名单里却没日线（C23）
+    for d in DAYS[:5]:
+        rows.append(row(d, "sh.600999", 3.0, 3.0))
+    # bj.830000：北交所，非 A 股（C05）
+    rows.append(row("2024-01-02", "bj.830000", 5.0, 5.0))
+
+    daily = pd.DataFrame(rows, columns=COLS)
+    # 重复行（C04）
+    daily = pd.concat([daily, daily[(daily["code"] == "sh.600036")
+                                    & (daily["date"] == "2024-01-03")]], ignore_index=True)
+    # 无法解析的数值（C03）
+    daily.loc[(daily["code"] == "sh.689009") & (daily["date"] == "2024-01-02"), "turn"] = "abc"
+
+    day_dir = raw / "daily_by_date"
+    day_dir.mkdir(parents=True)
+    for d, g in daily.groupby("date"):
+        if d == "2024-01-10":
+            continue  # 交易日缺文件（C01）
+        g.to_parquet(day_dir / f"{d}.parquet", index=False)
+    g.assign(date="2024-01-06").to_parquet(day_dir / "2024-01-06.parquet", index=False)  # 非交易日（C01）
+
+    cal = pd.date_range("2024-01-01", "2024-01-31").strftime("%Y-%m-%d")
+    pd.DataFrame({"calendar_date": cal,
+                  "is_trading_day": ["1" if c in DAYS else "0" for c in cal]}
+                 ).to_parquet(raw / "trade_dates.parquet", index=False)
+    pd.DataFrame({
+        "code": ["sh.600036", "sz.000002", "sh.689009", "sz.300001", "sh.600999", "bj.830000"],
+        "code_name": ["招商银行", "万科A", "九号公司", "特锐德", "退市股", "北交所"],
+        "ipoDate": ["1999-11-10", "1991-01-29", "2020-10-29", "2009-10-30", "2000-01-01", "2020-01-01"],
+        "outDate": ["", "", "", "", "2024-01-05", ""],
+        "type": ["1", "1", "1", "1", "1", "1"],
+        "status": ["1", "1", "1", "1", "0", "1"],
+    }).to_parquet(raw / "stock_basic.parquet", index=False)
+    pd.DataFrame({"date": MONTH_ENDS * 5,
+                  "code": ["sh.600036", "sz.000002", "sh.689009", "sz.300001", "sh.600999"],
+                  "tradeStatus": "1", "code_name": ""}
+                 ).to_parquet(raw / "universe.parquet", index=False)
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        build(tmp / "raw")
+        code = quality.main(["--raw-dir", str(tmp / "raw"), "--out-dir", str(tmp / "out"),
+                             "--issue-dir", str(tmp / "issues")])
+        s = pd.read_csv(tmp / "out" / "summary.csv").set_index("编号")
+        report = (tmp / "out" / "quality_report.md").read_text(encoding="utf-8")
+
+        expect = {
+            "C01": ("FAIL", 2), "C03": ("FAIL", 1), "C04": ("FAIL", 2),
+            "C05": ("WARN", 1), "C06": ("WARN", 1), "C10": ("FAIL", 1),
+            "C11": ("WARN", 1), "C12": ("WARN", 1), "C17": ("INFO", 1),
+            "C19": ("WARN", 1), "C22": ("FAIL", 1), "C26": ("INFO", 0),  # 没有 sh.600000，锚点跳过
+        }
+        for cid, (status, n) in expect.items():
+            got = (s.loc[cid, "结论"], int(s.loc[cid, "问题数"]))
+            assert got == (status, n), f"{cid}: 期望 {(status, n)}，实际 {got}"
+        assert s.loc["C23", "结论"] == "FAIL"   # sh.600999 在名单里但 01-31 没日线
+        c19 = pd.read_csv(tmp / "issues" / "C19.csv")
+        assert set(c19["category"]) == {"复牌首日", "未解释"}, c19["category"].tolist()
+        assert code == 1                        # 有 FAIL，退出码应为 1
+        assert "## 检查结论" in report
+    print("\n全部断言通过")
+
+
+if __name__ == "__main__":
+    main()

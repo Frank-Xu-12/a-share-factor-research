@@ -29,6 +29,9 @@
 python3.14 -m venv .venv          # Windows: py -3.14 -m venv .venv
 source .venv/bin/activate         # Windows: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+python src/download.py           # 下载原始数据（BaoStock，约 20 小时，支持断点续传）
+python src/quality.py            # 原始数据质量检查 → results/quality/quality_report.md
+python tests/test_quality.py     # 用构造数据测试质量检查（不需要网络）
 # python run_all.py              # 待完成
 ```
 
@@ -37,6 +40,7 @@ pip install -r requirements.txt
 ```
 config.py        参数集中配置
 src/             下载、清洗、因子、评估、回测模块（开发中）
+tests/           测试（构造数据，不依赖网络）
 notebooks/       报告与图表
 results/         输出的图和表
 data/            原始与清洗后数据（不上传，可由代码重新下载）
