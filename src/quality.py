@@ -36,7 +36,10 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config  # noqa: E402
+from rules import (CDR_PREFIX, one_word, price_limit, round_cent, to_date,  # noqa: E402
+                   tradable)
 
 # 估值字段：第二阶段要用（例如 EP = 1 / peTTM）
 VALUATION_COLS = ["peTTM", "pbMRQ", "psTTM", "pcfNcfTTM"]
@@ -66,7 +69,6 @@ NEW_LISTING_DAYS = 5     # 上市后前 5 个交易日：注册制新股不设�
 # 退市整理期：2020 年退市新规后 15 个交易日，之前 30 个交易日；整理期结束到 outDate
 # 还隔着几天，所以取 40 个交易日
 DELIST_WINDOW = 40
-CDR_PREFIX = "sh.689"    # 科创板 CDR（存托凭证）代码段，被 "sh.68" 前缀误收进 A 股
 EXAMPLES_IN_REPORT = 8   # 报告里每项检查最多展示几行样例
 
 
@@ -225,39 +227,12 @@ def load_raw(raw_dir: Path) -> RawData:
 # ---------------------------------------------------------------------------
 # 2. 辅助计算
 # ---------------------------------------------------------------------------
-def board_of(code: pd.Series) -> pd.Series:
-    """按代码前缀分板块：star 科创板、chinext 创业板、main 主板。"""
-    out = pd.Series("main", index=code.index, dtype="str")
-    out[code.str.startswith("sh.68")] = "star"
-    out[code.str.startswith("sz.30")] = "chinext"
-    return out
 
 
-def price_limit(daily: pd.DataFrame) -> pd.Series:
-    """每行当天适用的涨跌幅限制比例（按当天的板块规则和 isST，都是当时可知的信息）。
-
-    - 科创板：20%（ST 也是 20%）
-    - 创业板：2020-08-24 起 20%（ST 也是 20%），之前 10%（ST 5%）
-    - 主板：10%，ST 5%（主板 ST 改为 10% 发生在 2026 年，在样本区间之后）
-    """
-    board = board_of(daily["code"])
-    st = daily["isST"] == 1
-    reform = daily["date"] >= pd.Timestamp(config.CHINEXT_REFORM_DATE)
-    lim = np.where(st, config.PRICE_LIMIT["st"], config.PRICE_LIMIT["main"])
-    lim = np.where(board == "star", config.PRICE_LIMIT["star"], lim)
-    lim = np.where((board == "chinext") & reform, config.PRICE_LIMIT["chinext_new"], lim)
-    return pd.Series(lim, index=daily.index)
 
 
-def round_cent(x: pd.Series) -> pd.Series:
-    """四舍五入到分（交易所算涨跌停价的方式）。加 1e-9 防止 2.675 这类浮点误差舍错。"""
-    return np.floor(x * 100 + 0.5 + 1e-9) / 100
 
 
-def to_date(s: pd.Series) -> pd.Series:
-    """BaoStock 的日期字符串转成日期；空字符串（如未退市股票的 outDate）变成 NaT。"""
-    s = s.astype("str")
-    return pd.to_datetime(s.where(s.str.strip() != ""), errors="coerce")
 
 
 def add_context(raw: RawData) -> pd.DataFrame:
@@ -293,9 +268,6 @@ def add_context(raw: RawData) -> pd.DataFrame:
     return d
 
 
-def tradable(d: pd.DataFrame) -> pd.Series:
-    """当天真正有成交：tradestatus == 1 且 volume > 0（两个条件实测都有例外，取交集）。"""
-    return (d["tradestatus"] == 1) & (d["volume"] > 0)
 
 
 DETAIL_COLS = ["date", "code", "open", "high", "low", "close", "preclose", "volume",
@@ -360,7 +332,9 @@ def check_categories(d: pd.DataFrame) -> CheckResult:
 
 
 def check_trading_missing(d: pd.DataFrame) -> CheckResult:
-    trading = tradable(d)
+    # 这里不用 tradable()：它本身要求 amount > 0，会先把 amount 缺失的行排除掉，C09 就查不出来了。
+    # 沿用"交易所标记正常交易且有成交量"作为检查范围
+    trading = (d["tradestatus"] == 1) & (d["volume"] > 0)
     cols = ["open", "high", "low", "close", "preclose", "amount", "turn", "pctChg"]
     bad = d.loc[trading & d[cols].isna().any(axis=1), DETAIL_COLS]
     return make_result("C09", "有成交日的关键字段缺失", bad,
@@ -368,7 +342,7 @@ def check_trading_missing(d: pd.DataFrame) -> CheckResult:
 
 
 def check_price_logic(d: pd.DataFrame) -> CheckResult:
-    trading = tradable(d)
+    trading = (d["tradestatus"] == 1) & (d["volume"] > 0)   # 同 C09，否则 amount<=0 永远查不出来
     p = d[["open", "high", "low", "close", "preclose"]]
     problems = pd.Series("", index=d.index, dtype="str")
     rules = {
@@ -655,15 +629,10 @@ def check_one_price_limit(raw: RawData, d: pd.DataFrame) -> CheckResult:
     一字涨停买不进，一字跌停卖不出。config.EXCLUDE_LIMIT_UP_UNBUYABLE 会在调仓日剔除一字涨停，
     这里统计它在月末调仓日影响多少行；一字跌停在回测里意味着持仓当天卖不掉。
     """
-    need = DETAIL_COLS
-    t = d.loc[tradable(d) & (d["preclose"] > 0), need]
-    flat = (t["open"] == t["high"]) & (t["high"] == t["low"]) & (t["low"] == t["close"])
-    t = t[flat].copy()
-    lim = price_limit(t)
-    tol = config.LIMIT_PRICE_TOL
-    up = (t["close"] - round_cent(t["preclose"] * (1 + lim))).abs() <= tol
-    dn = (t["close"] - round_cent(t["preclose"] * (1 - lim))).abs() <= tol
-    t = t[up | dn].copy()
+    up_all, dn_all = one_word(d)
+    keep = up_all | dn_all
+    t = d.loc[keep, DETAIL_COLS].copy()
+    up = up_all[keep]
     t["type"] = np.where(up[t.index], "一字涨停", "一字跌停")
     month_ends = pd.to_datetime(pd.Series(raw.universe["date"].unique()))
     t["month_end"] = t["date"].isin(month_ends)

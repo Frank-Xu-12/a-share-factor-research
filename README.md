@@ -32,6 +32,9 @@ pip install -r requirements.txt
 python src/download.py           # 下载原始数据（BaoStock，约 20 小时，支持断点续传）
 python src/quality.py            # 原始数据质量检查 → results/quality/quality_report.md
 python tests/test_quality.py     # 用构造数据测试质量检查（不需要网络）
+python src/download_shares.py    # 下载季度总股本（BaoStock，十几个小时，支持断点续传）
+python src/clean.py              # 清洗 → data/clean/（日线面板、月末股票池、下月收益）+ results/clean/clean_report.md
+python tests/test_clean.py       # 用构造数据测试清洗（不需要网络）
 python scripts/recheck_days.py 2022-07-20   # 重新下载某天并与已存数据比对
 # python run_all.py              # 待完成
 ```
