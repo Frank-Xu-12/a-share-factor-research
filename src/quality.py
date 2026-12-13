@@ -100,7 +100,8 @@ HANDLING = {
     "C24": "重新下载对应月份的名单，否则会有幸存者偏差",
     "C25": "核对 outDate；股票池不用 outDate 做剔除（事后信息）",
     "C26": "锚点不符说明收益口径或数据有误，必须先查清",
-    "C27": "确认名单简称是否为当时的简称；若是，以 isST 为准还是简称为准需要决定",
+    "C27": "名单简称若是下载时的快照（从不随时间变化），不能用来判断当时是否 ST，"
+           "股票池只用日线的 isST；若要交叉核对，需另找历史简称或 ST 变更记录",
     "C28": "第二阶段用 EP、BP 时，缺失的股票当月不参与该因子",
     "C29": "估值为 0 当作缺失",
     "C30": "调仓日一字涨停的股票不买入（config.EXCLUDE_LIMIT_UP_UNBUYABLE）；"
@@ -589,7 +590,10 @@ def check_st_name(raw: RawData, d: pd.DataFrame) -> CheckResult:
     """月末当天：日线的 isST 与名单里的证券简称是否一致（简称带 ST 应当 isST == 1）。
 
     股票池要按 isST 剔除 ST 股，这个字段必须可靠。名单的 code_name 是 query_all_stock(当天)
-    返回的简称；如果它其实是今天的简称而不是当时的，这里会出现大量不一致，结论要看明细判断。
+    返回的简称；但实测它是下载时的当前简称（同一只股票在所有月末简称都一样，例如 sz.000004
+    在 2017 年就叫"国华退"），拿它比对历史 isST 会产生大量假的不一致。
+    所以先看简称是否随时间变化过：多个月末、却没有任何一只股票改过名，就判定为快照，
+    只列出不一致行供参考，结论为 INFO、问题数为 0。
     """
     uni = raw.universe
     if "code_name" not in uni.columns or (uni["code_name"].fillna("").astype("str") == "").all():
@@ -603,9 +607,20 @@ def check_st_name(raw: RawData, d: pd.DataFrame) -> CheckResult:
     name_st = m["code_name"].fillna("").astype("str").str.upper().str.contains("ST")
     bad = m[name_st != (m["isST"] == 1)].copy()
     bad["problem"] = np.where(name_st[bad.index], "简称带 ST 但 isST=0", "isST=1 但简称不带 ST")
-    return make_result("C27", "ST 标记一致", bad[["date", "code", "code_name", "isST", "problem"]],
-                       f"{m['date'].nunique()} 个月末、{len(m):,} 行，比对 isST 与名单简称"
-                       "（简称含 ST、*ST、SST 视为 ST）", "WARN")
+    bad = bad[["date", "code", "code_name", "isST", "problem"]]
+    note = (f"{m['date'].nunique()} 个月末、{len(m):,} 行，比对 isST 与名单简称"
+            "（简称含 ST、*ST、SST 视为 ST）")
+
+    # 名单简称是否随时间变化：出现在 2 个以上月末的股票里，有没有任何一只改过名
+    multi = u.groupby("code")["date"].nunique() >= 2
+    n_names = u.groupby("code")["code_name"].nunique()
+    if multi.sum() >= 10 and (n_names[multi] <= 1).all():
+        return CheckResult(
+            "C27", "ST 标记一致", "INFO", 0,
+            note + f"。但名单里 {int(multi.sum()):,} 只跨月末的股票没有一只改过简称，说明简称是下载时的"
+            f"快照、不是当时的简称，无法用来核对 isST；不一致的 {len(bad):,} 行仅供参考，不计问题",
+            bad)
+    return make_result("C27", "ST 标记一致", bad, note, "WARN")
 
 
 def check_valuation(d: pd.DataFrame) -> list[CheckResult]:

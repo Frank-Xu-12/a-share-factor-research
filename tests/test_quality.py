@@ -127,7 +127,29 @@ def build(raw: Path) -> None:
                  ).to_parquet(raw / "universe.parquet", index=False)
 
 
+def test_st_name_snapshot() -> None:
+    """名单简称从不随时间变化（下载时的快照）时，C27 不能把简称和历史 isST 的差异算成问题。"""
+    dates = pd.to_datetime(["2024-01-31", "2024-02-29", "2024-03-29"])
+    codes = [f"sh.6000{i:02d}" for i in range(12)]
+    uni = pd.DataFrame([(d.strftime("%Y-%m-%d"), c, "*ST甲" if c == "sh.600000" else "某股")
+                        for d in dates for c in codes], columns=["date", "code", "code_name"])
+    # sh.600000 只在 3 月戴帽：快照简称在 1、2 月与 isST 不一致
+    daily = pd.DataFrame([(d, c, float(c == "sh.600000" and d == dates[-1]))
+                          for d in dates for c in codes], columns=["date", "code", "isST"])
+    for col in quality.DETAIL_COLS:
+        if col not in daily:
+            daily[col] = 1.0
+    raw = quality.RawData([], pd.DataFrame(), uni, daily, *[pd.DataFrame()] * 4)
+    r = quality.check_st_name(raw, daily)
+    assert (r.status, r.n_issues, len(r.detail)) == ("INFO", 0, 2), (r.status, r.n_issues, r.note)
+    # 简称随时间变化（历史简称）时照常比对：sh.600000 1、2 月叫"甲"，3 月改为"*ST甲"
+    uni.loc[(uni["code"] == "sh.600000") & (uni["date"] != "2024-03-29"), "code_name"] = "甲"
+    r = quality.check_st_name(raw, daily)
+    assert (r.status, r.n_issues) == ("PASS", 0), (r.status, r.n_issues, r.note)
+
+
 def main() -> None:
+    test_st_name_snapshot()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         build(tmp / "raw")
