@@ -32,6 +32,7 @@ pip install -r requirements.txt
 python src/download.py           # 下载原始数据（BaoStock，约 20 小时，支持断点续传）
 python src/quality.py            # 原始数据质量检查 → results/quality/quality_report.md
 python tests/test_quality.py     # 用构造数据测试质量检查（不需要网络）
+python scripts/recheck_days.py 2022-07-20   # 重新下载某天并与已存数据比对
 # python run_all.py              # 待完成
 ```
 

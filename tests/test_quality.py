@@ -68,9 +68,19 @@ def build(raw: Path) -> None:
         if d == "2024-01-09":
             rows.append(row(d, "sz.300001", prev, prev, volume=0, amount=0.0, turn=0.0))
             continue
+        if d == "2024-01-31":
+            # 一字涨停（C30）：创业板 20%，37.5 × 1.2 = 45.0，开高低收都是 45.0
+            rows.append(row(d, "sz.300001", 45.0, prev, open_=45.0, high=45.0, low=45.0))
+            continue
         c = round(prev * 1.25, 2) if d == "2024-01-03" else prev
         rows.append(row(d, "sz.300001", c, prev))
         prev = c
+    # sz.000005：停牌 3 天后进入退市整理期，首日跌 50%（C19 应归为"退市整理期"而不是"复牌首日"）
+    for d in DAYS[:3]:
+        rows.append(row(d, "sz.000005", 4.0, 4.0, volume=0, tradestatus=0, turn=0.0,
+                        amount=0.0, pct=0.0))
+    rows.append(row("2024-01-05", "sz.000005", 2.0, 4.0))
+    rows.append(row("2024-01-08", "sz.000005", 1.9, 2.0))
     # sh.600999：outDate 是 01-05，但 01-08 还有一行（C22）；01-31 在名单里却没日线（C23）
     for d in DAYS[:5]:
         rows.append(row(d, "sh.600999", 3.0, 3.0))
@@ -83,6 +93,8 @@ def build(raw: Path) -> None:
                                     & (daily["date"] == "2024-01-03")]], ignore_index=True)
     # 无法解析的数值（C03）
     daily.loc[(daily["code"] == "sh.689009") & (daily["date"] == "2024-01-02"), "turn"] = "abc"
+    # 估值为 0（C29）
+    daily.loc[(daily["code"] == "sh.689009") & (daily["date"] == "2024-01-03"), "pbMRQ"] = "0"
 
     day_dir = raw / "daily_by_date"
     day_dir.mkdir(parents=True)
@@ -97,16 +109,21 @@ def build(raw: Path) -> None:
                   "is_trading_day": ["1" if c in DAYS else "0" for c in cal]}
                  ).to_parquet(raw / "trade_dates.parquet", index=False)
     pd.DataFrame({
-        "code": ["sh.600036", "sz.000002", "sh.689009", "sz.300001", "sh.600999", "bj.830000"],
-        "code_name": ["招商银行", "万科A", "九号公司", "特锐德", "退市股", "北交所"],
-        "ipoDate": ["1999-11-10", "1991-01-29", "2020-10-29", "2009-10-30", "2000-01-01", "2020-01-01"],
-        "outDate": ["", "", "", "", "2024-01-05", ""],
-        "type": ["1", "1", "1", "1", "1", "1"],
-        "status": ["1", "1", "1", "1", "0", "1"],
+        "code": ["sh.600036", "sz.000002", "sh.689009", "sz.300001", "sh.600999", "bj.830000",
+                 "sz.000005"],
+        "code_name": ["招商银行", "万科A", "九号公司", "特锐德", "退市股", "北交所", "整理期股"],
+        "ipoDate": ["1999-11-10", "1991-01-29", "2020-10-29", "2009-10-30", "2000-01-01",
+                    "2020-01-01", "1990-12-10"],
+        # sh.600036 在样本结束之后才退市（C25 不应报）；sz.000005 在样本内退市
+        "outDate": ["2026-03-01", "", "", "", "2024-01-05", "", "2024-01-10"],
+        "type": ["1"] * 7,
+        "status": ["1", "1", "1", "1", "0", "1", "0"],
     }).to_parquet(raw / "stock_basic.parquet", index=False)
     pd.DataFrame({"date": MONTH_ENDS * 5,
                   "code": ["sh.600036", "sz.000002", "sh.689009", "sz.300001", "sh.600999"],
-                  "tradeStatus": "1", "code_name": ""}
+                  "tradeStatus": "1",
+                  # sh.600036 简称带 ST 但当天 isST=0（C27）
+                  "code_name": ["ST招行", "万科A", "九号公司", "特锐德", "退市股"]}
                  ).to_parquet(raw / "universe.parquet", index=False)
 
 
@@ -124,13 +141,17 @@ def main() -> None:
             "C05": ("WARN", 1), "C06": ("WARN", 1), "C10": ("FAIL", 1),
             "C11": ("WARN", 1), "C12": ("WARN", 1), "C17": ("INFO", 1),
             "C19": ("WARN", 1), "C22": ("FAIL", 1), "C26": ("INFO", 0),  # 没有 sh.600000，锚点跳过
+            "C25": ("PASS", 0), "C27": ("WARN", 1), "C28": ("INFO", 0), "C29": ("WARN", 1),
+            "C30": ("INFO", 1),
         }
         for cid, (status, n) in expect.items():
             got = (s.loc[cid, "结论"], int(s.loc[cid, "问题数"]))
             assert got == (status, n), f"{cid}: 期望 {(status, n)}，实际 {got}"
         assert s.loc["C23", "结论"] == "FAIL"   # sh.600999 在名单里但 01-31 没日线
         c19 = pd.read_csv(tmp / "issues" / "C19.csv")
-        assert set(c19["category"]) == {"复牌首日", "未解释"}, c19["category"].tolist()
+        cat = dict(zip(c19["code"], c19["category"]))
+        assert cat == {"sz.000002": "复牌首日", "sz.300001": "未解释",
+                       "sz.000005": "退市整理期"}, cat
         assert code == 1                        # 有 FAIL，退出码应为 1
         assert "## 检查结论" in report
     print("\n全部断言通过")

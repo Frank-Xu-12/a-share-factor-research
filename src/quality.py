@@ -38,17 +38,20 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config  # noqa: E402
 
+# 估值字段：第二阶段要用（例如 EP = 1 / peTTM）
+VALUATION_COLS = ["peTTM", "pbMRQ", "psTTM", "pcfNcfTTM"]
 # 日线里所有字段；除 date/code 外都应该能转成数字
 DAILY_COLS = config.DAILY_FIELDS.split(",")
 NUMERIC_COLS = [c for c in DAILY_COLS if c not in ("date", "code")]
-# 载入内存时保留的列（估值字段只统计缺失率，不保留，省内存）
+# 载入内存时保留的列
 KEEP_COLS = ["date", "code", "open", "high", "low", "close", "preclose", "volume",
-             "amount", "adjustflag", "turn", "tradestatus", "pctChg", "isST"]
+             "amount", "adjustflag", "turn", "tradestatus", "pctChg", "isST"] + VALUATION_COLS
 
 # 省内存：取值只有 0/1/3 的标记列和不需要高精度的列用 float32（空值仍可表示为 NaN）。
 # 价格、成交量、成交额保持 float64，保证收益连乘能精确复算到 1e-6
 SMALL_DTYPES = {"adjustflag": "float32", "tradestatus": "float32", "isST": "float32",
-                "turn": "float32", "pctChg": "float32"}
+                "turn": "float32", "pctChg": "float32",
+                **{c: "float32" for c in VALUATION_COLS}}
 
 # 复现锚点：sh.600000 在 2024 年的累计收益（close/preclose 连乘），已和后复权价格核对过
 ANCHOR_CODE = "sh.600000"
@@ -60,9 +63,49 @@ PCTCHG_TOL = 0.01        # pctChg 与 (close/preclose-1)*100 之差，单位：�
 VWAP_TOL = 0.01          # 成交均价 amount/volume 允许超出 [low, high] 的比例
 PRECLOSE_TOL = 1e-6      # preclose 与上一条记录 close 的相对差，小于它视为相等
 NEW_LISTING_DAYS = 5     # 上市后前 5 个交易日：注册制新股不设涨跌幅限制
-DELIST_WINDOW = 15       # 退市整理期约 15 个交易日
+# 退市整理期：2020 年退市新规后 15 个交易日，之前 30 个交易日；整理期结束到 outDate
+# 还隔着几天，所以取 40 个交易日
+DELIST_WINDOW = 40
 CDR_PREFIX = "sh.689"    # 科创板 CDR（存托凭证）代码段，被 "sh.68" 前缀误收进 A 股
 EXAMPLES_IN_REPORT = 8   # 报告里每项检查最多展示几行样例
+
+
+# 每项检查发现问题时，clean.py 的处理建议。报告里只列出非 PASS 的项。
+# 原则：能用"当时可知"的信息判断的才能写成剔除规则；用到事后信息（outDate 等）的只能解释
+HANDLING = {
+    "C01": "重新运行 download.py 补齐；不能带着缺失的交易日进入清洗",
+    "C02": "删除问题文件后重新下载",
+    "C03": "逐个核对；无法解析的值当作缺失",
+    "C04": "先核对重复行是否完全相同；相同则去重，不同则重新下载当天",
+    "C05": "股票池按 config.A_SHARE_PREFIXES 过滤",
+    "C06": "剔除 sh.689 开头的 CDR（不是普通 A 股，交易规则和股本口径不同）",
+    "C07": "股票池只保留 stock_basic 中 type == 1 的代码",
+    "C08": "逐个核对；取值异常的行当作不可交易",
+    "C09": "关键字段缺失的行当作不可交易，收益记为缺失",
+    "C10": "逐个核对；价格自相矛盾的行当作不可交易",
+    "C11": "可交易 = tradestatus == 1 且 volume > 0；该行按停牌处理",
+    "C12": "同上，volume == 0 的行按停牌处理，当天不能买卖",
+    "C13": "多为退市前 tradestatus 标错、其实有成交（对照 C11）；以 volume > 0 判断，"
+           "确实无成交的行收益记 0",
+    "C14": "用 scripts/recheck_days.py 重新下载比对；确认是源数据错误后，"
+           "这几天的 volume、amount、turn 设为缺失，换手率因子窗口内跳过",
+    "C15": "换手率 > 100% 多见于上市首日，新股已被'上市满 365 天'剔除；其余逐个核对",
+    "C16": "收益一律用 close / preclose - 1，不用 pctChg",
+    "C17": "不需要处理：close / preclose 已包含分红送转",
+    "C18": "逐个核对（缩股等）；收益仍用 close / preclose",
+    "C19": "不剔除行情；但复牌首日不能作为买入日（月末停牌的股票已被剔除，下个月末才可能买入）",
+    "C20": "缺行期间视为停牌，收益为 0，期间不能调仓",
+    "C22": "以日线为准，退市日后的行删除",
+    "C23": "股票池以月末名单为准；不一致的月份重新下载名单",
+    "C24": "重新下载对应月份的名单，否则会有幸存者偏差",
+    "C25": "核对 outDate；股票池不用 outDate 做剔除（事后信息）",
+    "C26": "锚点不符说明收益口径或数据有误，必须先查清",
+    "C27": "确认名单简称是否为当时的简称；若是，以 isST 为准还是简称为准需要决定",
+    "C28": "第二阶段用 EP、BP 时，缺失的股票当月不参与该因子",
+    "C29": "估值为 0 当作缺失",
+    "C30": "调仓日一字涨停的股票不买入（config.EXCLUDE_LIMIT_UP_UNBUYABLE）；"
+           "一字跌停的持仓当天卖不出，回测里顺延到下一个可卖出日",
+}
 
 
 @dataclass
@@ -413,8 +456,10 @@ def check_price_limits(d: pd.DataFrame) -> CheckResult:
 
     分类（按优先级）：
       上市初期   上市后前 5 个交易日（注册制新股不设涨跌幅；老规则首日 44%）
+      退市整理期 距 outDate 不到 40 个交易日 —— 用到事后信息，只能解释，不能拿来剔除。
+                 整理期首日不设涨跌幅，而且前面通常停牌过，所以必须排在"复牌首日"之前判断，
+                 否则会被误归为复牌首日
       复牌首日   上一条记录停牌或无成交，或中间缺了交易日（暂停上市后恢复上市首日不设限）
-      退市整理期 距 outDate 不到 15 个交易日 —— 用到事后信息，只能解释，不能拿来剔除
       未解释     以上都不是，需要逐个核对
     """
     need = DETAIL_COLS + ["prev_status", "prev_volume", "gap_days", "days_since_ipo",
@@ -430,15 +475,16 @@ def check_price_limits(d: pd.DataFrame) -> CheckResult:
 
     resume = ((b["prev_status"] == 0) | ~(b["prev_volume"] > 0) | (b["gap_days"] > 1))
     cat = np.select(
-        [b["days_since_ipo"] < NEW_LISTING_DAYS, resume, b["days_to_out"] <= DELIST_WINDOW],
-        ["上市初期", "复牌首日", "退市整理期"], default="未解释")
+        [b["days_since_ipo"] < NEW_LISTING_DAYS, b["days_to_out"] <= DELIST_WINDOW, resume],
+        ["上市初期", "退市整理期", "复牌首日"], default="未解释")
     b["category"] = cat
     counts = b["category"].value_counts()
     n_unexplained = int(counts.get("未解释", 0))
     note = ("最高/最低价突破当日涨跌停价（容差 0.01 元）。分类："
             + "，".join(f"{k} {v}" for k, v in counts.items())
             + "。问题数只计'未解释'。复牌首日收益巨大，回测不应在复牌日买入")
-    cols = DETAIL_COLS + ["limit", "limit_up", "limit_down", "days_since_ipo", "category"]
+    cols = DETAIL_COLS + ["limit", "limit_up", "limit_down", "days_since_ipo", "days_to_out",
+                          "category"]
     return make_result("C19", "涨跌停越界", b[cols], note, "WARN", n=n_unexplained)
 
 
@@ -497,10 +543,17 @@ def check_universe(raw: RawData, d: pd.DataFrame) -> list[CheckResult]:
     covers_me = np.array([((me >= a) & (me <= b)).any() for a, b in
                           zip(exited["min"], exited["max"])], dtype=bool)
     lost = exited[covers_me & ~in_uni].reset_index()
+    # 没进过名单、但存续期也没跨过任何月末的（多半在名单起点 START_DATE 之前就退市了），不算漏
+    n_before = int((~in_uni & ~covers_me & (exited["max"] < me[0])).sum())
+    n_short = int((~in_uni & ~covers_me & (exited["max"] >= me[0])).sum())
 
-    # 基本信息说已退市，但日线一直到最后一天还在
+    # 基本信息说在样本内退市，但日线一直到最后一天还在。
+    # stock_basic 是下载当天（2026 年）的快照，outDate 在样本结束之后的股票交易到最后一天很正常
     sb = raw.stock_basic
-    sb_out = sb[(sb["outDate"].fillna("") != "") & sb["code"].isin(life.index)]
+    out = to_date(sb["outDate"])
+    in_life = sb["code"].isin(life.index)
+    sb_out = sb[in_life & out.notna() & (out <= last_day)]
+    n_out_after = int((in_life & (out > last_day)).sum())
     still = life.loc[sb_out["code"]]
     still = still[still["max"] >= last_day].reset_index()
 
@@ -509,9 +562,12 @@ def check_universe(raw: RawData, d: pd.DataFrame) -> list[CheckResult]:
                     f"{len(month_ends)} 个月末，名单（query_all_stock）与当天日线的 A 股代码应完全相同"),
         make_result("C24", "退市股保留", lost,
                     f"样本内停止交易的股票 {len(exited)} 只，其中 {int(in_uni.sum())} 只在月末名单里出现过；"
+                    f"没出现过的 {n_before} 只在第一个月末 {me[0]:%Y-%m-%d} 之前就停止交易，"
+                    f"{n_short} 只存续期没跨过任何月末。"
                     "列出的是存续期跨过月末却从没进名单的（幸存者偏差风险）"),
         make_result("C25", "退市日与日线矛盾", still,
-                    "stock_basic 有 outDate，但日线一直到样本最后一天还有记录", "WARN"),
+                    "stock_basic 的 outDate 在样本内，但日线一直到样本最后一天还有记录"
+                    f"（outDate 在样本结束之后的 {n_out_after} 只不算）", "WARN"),
     ]
 
 
@@ -527,6 +583,80 @@ def check_anchor(d: pd.DataFrame) -> CheckResult:
     return CheckResult("C26", "复现锚点", "PASS" if ok else "FAIL", 0 if ok else 1,
                        f"{ANCHOR_CODE} {ANCHOR_YEAR} 年 close/preclose 连乘 - 1 = {r:.6f}，"
                        f"应为 {ANCHOR_RETURN}（与后复权价格核对过）", detail)
+
+
+def check_st_name(raw: RawData, d: pd.DataFrame) -> CheckResult:
+    """月末当天：日线的 isST 与名单里的证券简称是否一致（简称带 ST 应当 isST == 1）。
+
+    股票池要按 isST 剔除 ST 股，这个字段必须可靠。名单的 code_name 是 query_all_stock(当天)
+    返回的简称；如果它其实是今天的简称而不是当时的，这里会出现大量不一致，结论要看明细判断。
+    """
+    uni = raw.universe
+    if "code_name" not in uni.columns or (uni["code_name"].fillna("").astype("str") == "").all():
+        return CheckResult("C27", "ST 标记一致", "INFO", 0, "月末名单没有证券简称，跳过")
+    u = uni[["date", "code", "code_name"]].copy()
+    u["date"] = pd.to_datetime(u["date"])
+    u["code"] = u["code"].astype("str")
+    me = d.loc[d["date"].isin(u["date"].unique()), DETAIL_COLS].copy()
+    me["code"] = me["code"].astype("str")
+    m = me.merge(u, on=["date", "code"], how="inner")
+    name_st = m["code_name"].fillna("").astype("str").str.upper().str.contains("ST")
+    bad = m[name_st != (m["isST"] == 1)].copy()
+    bad["problem"] = np.where(name_st[bad.index], "简称带 ST 但 isST=0", "isST=1 但简称不带 ST")
+    return make_result("C27", "ST 标记一致", bad[["date", "code", "code_name", "isST", "problem"]],
+                       f"{m['date'].nunique()} 个月末、{len(m):,} 行，比对 isST 与名单简称"
+                       "（简称含 ST、*ST、SST 视为 ST）", "WARN")
+
+
+def check_valuation(d: pd.DataFrame) -> list[CheckResult]:
+    """估值字段：有成交行的缺失率（按年），以及疑似占位的 0 值。"""
+    t = d.loc[tradable(d), ["date"] + VALUATION_COLS]
+    y = t["date"].dt.year
+    cover = t[VALUATION_COLS].isna().groupby(y).mean().mul(100).round(2)
+    cover.columns = [f"{c}缺失%" for c in VALUATION_COLS]
+    cover.insert(0, "有成交行", t.groupby(y).size())
+    cover = cover.rename_axis("年份").reset_index()
+    total_missing = t[VALUATION_COLS].isna().mean().mul(100)
+    info = CheckResult("C28", "估值字段覆盖", "INFO", 0,
+                       "有成交行的估值字段缺失率（整体）："
+                       + "，".join(f"{c} {v:.2f}%" for c, v in total_missing.items())
+                       + "。明细为按年统计", cover)
+
+    zero = (t[VALUATION_COLS] == 0).any(axis=1)
+    bad = d.loc[zero[zero].index, DETAIL_COLS + VALUATION_COLS]
+    neg_pe = float((t["peTTM"] < 0).mean() * 100)
+    neg_pb = int((t["pbMRQ"] < 0).sum())
+    warn = make_result("C29", "估值字段为 0", bad,
+                       "有成交行里估值恰好为 0，多半是缺失被写成了 0，算 EP、BP 前要当作缺失。"
+                       f"（参考：peTTM 为负即亏损的占 {neg_pe:.1f}%，pbMRQ 为负即净资产为负的 "
+                       f"{neg_pb} 行，都是正常现象）", "WARN")
+    return [info, warn]
+
+
+def check_one_price_limit(raw: RawData, d: pd.DataFrame) -> CheckResult:
+    """一字涨停 / 一字跌停：open == high == low == close 且等于涨（跌）停价。
+
+    一字涨停买不进，一字跌停卖不出。config.EXCLUDE_LIMIT_UP_UNBUYABLE 会在调仓日剔除一字涨停，
+    这里统计它在月末调仓日影响多少行；一字跌停在回测里意味着持仓当天卖不掉。
+    """
+    need = DETAIL_COLS
+    t = d.loc[tradable(d) & (d["preclose"] > 0), need]
+    flat = (t["open"] == t["high"]) & (t["high"] == t["low"]) & (t["low"] == t["close"])
+    t = t[flat].copy()
+    lim = price_limit(t)
+    tol = config.LIMIT_PRICE_TOL
+    up = (t["close"] - round_cent(t["preclose"] * (1 + lim))).abs() <= tol
+    dn = (t["close"] - round_cent(t["preclose"] * (1 - lim))).abs() <= tol
+    t = t[up | dn].copy()
+    t["type"] = np.where(up[t.index], "一字涨停", "一字跌停")
+    month_ends = pd.to_datetime(pd.Series(raw.universe["date"].unique()))
+    t["month_end"] = t["date"].isin(month_ends)
+    n_me_up = int(((t["type"] == "一字涨停") & t["month_end"]).sum())
+    n_me_dn = int(((t["type"] == "一字跌停") & t["month_end"]).sum())
+    note = (f"全样本一字涨停 {int((t['type'] == '一字涨停').sum()):,} 行、一字跌停 "
+            f"{int((t['type'] == '一字跌停').sum()):,} 行；其中月末调仓日一字涨停 {n_me_up} 行"
+            f"（会被股票池剔除）、一字跌停 {n_me_dn} 行（持仓卖不出）。问题数为调仓日的两者之和")
+    return CheckResult("C30", "一字涨跌停", "INFO", n_me_up + n_me_dn, note, t)
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +720,11 @@ def write_outputs(results: list[CheckResult], raw: RawData, d: pd.DataFrame,
         md_table(raw.missing_counts),
         "## 检查结论\n",
         md_table(summary[["编号", "检查项", "结论", "问题数", "说明"]]),
+        "## clean.py 处理建议\n",
+        "只列出非 PASS 的项。建议需逐项确认后再写进 clean.py。\n",
+        md_table(pd.DataFrame([{"编号": r.check_id, "检查项": r.name, "结论": r.status,
+                                "处理建议": HANDLING.get(r.check_id, "")}
+                               for r in results if r.status != "PASS"])),
         "## 问题样例\n",
     ]
     for r in results:
@@ -618,6 +753,9 @@ def run_checks(raw: RawData) -> tuple[list[CheckResult], pd.DataFrame]:
     results += check_listing_dates(d)
     results += check_universe(raw, d)
     results.append(check_anchor(d))
+    results.append(check_st_name(raw, d))
+    results += check_valuation(d)
+    results.append(check_one_price_limit(raw, d))
     return results, d
 
 
