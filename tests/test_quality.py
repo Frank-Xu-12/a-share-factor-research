@@ -39,12 +39,17 @@ def row(date, code, close, preclose, volume=1000, tradestatus=1, isST=0,
 
 def build(raw: Path) -> None:
     rows = []
-    # sh.600036：正常股票，01-05 除息（preclose 9.9 < 上一日收盘 10）
+    # sh.600036：正常股票，01-05 除息（preclose 9.9 < 上一日收盘 10）；
+    # 01-09 的 amount 沿用了 01-08 的值（10100），volume 却不同（C31）。
+    # 成交均价 10100/990 = 10.20 恰好没越出 [low, high]，C14 抓不到，只有 C31 能抓到
     closes = [10, 10, 10, 10, 10.2, 10.3, 10.3, 10.4]
     prev = 10.0
     for i, (d, c) in enumerate(zip(DAYS, closes)):
         pc = 9.9 if d == "2024-01-05" else prev
-        rows.append(row(d, "sh.600036", float(c), pc))
+        if d == "2024-01-09":
+            rows.append(row(d, "sh.600036", float(c), pc, volume=990, amount=10100.0))
+        else:
+            rows.append(row(d, "sh.600036", float(c), pc))
         prev = float(c)
     # sz.000002：01-04 起停牌，其中 01-05 停牌却有成交量（C11），01-08 复牌首日涨 30%（C19 复牌首日）
     prev = 20.0
@@ -164,7 +169,7 @@ def main() -> None:
             "C11": ("WARN", 1), "C12": ("WARN", 1), "C17": ("INFO", 1),
             "C19": ("WARN", 1), "C22": ("FAIL", 1), "C26": ("INFO", 0),  # 没有 sh.600000，锚点跳过
             "C25": ("PASS", 0), "C27": ("WARN", 1), "C28": ("INFO", 0), "C29": ("WARN", 1),
-            "C30": ("INFO", 1),
+            "C30": ("INFO", 1), "C31": ("WARN", 1),
         }
         for cid, (status, n) in expect.items():
             got = (s.loc[cid, "结论"], int(s.loc[cid, "问题数"]))
@@ -174,6 +179,9 @@ def main() -> None:
         cat = dict(zip(c19["code"], c19["category"]))
         assert cat == {"sz.000002": "复牌首日", "sz.300001": "未解释",
                        "sz.000005": "退市整理期"}, cat
+        c31 = pd.read_csv(tmp / "issues" / "C31.csv")
+        assert c31[["date", "code"]].values.tolist() == [["2024-01-09", "sh.600036"]], c31
+        assert "C14" not in s.index or s.loc["C14", "问题数"] == 0 or             "sh.600036" not in pd.read_csv(tmp / "issues" / "C14.csv")["code"].tolist()
         assert code == 1                        # 有 FAIL，退出码应为 1
         assert "## 检查结论" in report
     print("\n全部断言通过")

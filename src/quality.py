@@ -87,8 +87,8 @@ HANDLING = {
     "C12": "同上，volume == 0 的行按停牌处理，当天不能买卖",
     "C13": "多为退市前 tradestatus 标错、其实有成交（对照 C11）；以 volume > 0 判断，"
            "确实无成交的行收益记 0",
-    "C14": "用 scripts/recheck_days.py 重新下载比对；确认是源数据错误后，"
-           "这几天的 volume、amount、turn 设为缺失，换手率因子窗口内跳过",
+    "C14": "已用 scripts/recheck_days.py 核实是源数据错误（见 C31）：amount 是前一日的值，"
+           "volume、turn 正常；这些行的 amount 设为缺失，不影响换手率因子",
     "C15": "换手率 > 100% 多见于上市首日，新股已被'上市满 365 天'剔除；其余逐个核对",
     "C16": "收益一律用 close / preclose - 1，不用 pctChg",
     "C17": "不需要处理：close / preclose 已包含分红送转",
@@ -104,6 +104,7 @@ HANDLING = {
            "股票池只用日线的 isST；若要交叉核对，需另找历史简称或 ST 变更记录",
     "C28": "第二阶段用 EP、BP 时，缺失的股票当月不参与该因子",
     "C29": "估值为 0 当作缺失",
+    "C31": "amount 设为缺失（volume、turn 不受影响）；用到成交额的因子当天跳过",
     "C30": "调仓日一字涨停的股票不买入（config.EXCLUDE_LIMIT_UP_UNBUYABLE）；"
            "一字跌停的持仓当天卖不出，回测里顺延到下一个可卖出日",
 }
@@ -750,6 +751,25 @@ def write_outputs(results: list[CheckResult], raw: RawData, d: pd.DataFrame,
     (out_dir / "quality_report.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def check_stale_amount(d: pd.DataFrame) -> CheckResult:
+    """成交额与同一只股票上一条记录完全相同、成交量却不同：源数据把前一日的 amount 带了过来。
+
+    2026-12 用 scripts/recheck_days.py 核实过：C14 的 61 行全部如此，按日接口和逐只接口
+    返回的值一样（是 BaoStock 源数据本身的问题，不是下载出错）；volume 和 turn 正常
+    （volume/turn 与次日一致）。这里另外还能抓到成交均价碰巧没越界的同类行。
+    """
+    prev_amount = d.groupby("code", sort=False, observed=True)["amount"].shift(1)
+    mask = (tradable(d) & (d["amount"] > 0) & (d["amount"] == prev_amount)
+            & (d["volume"] != d["prev_volume"]))
+    bad = d.loc[mask, DETAIL_COLS].copy()
+    bad["prev_amount"] = prev_amount[mask]
+    by_day = bad["date"].dt.strftime("%Y-%m-%d").value_counts()
+    days = "，".join(f"{k} {v} 行" for k, v in by_day.head(5).items())
+    return make_result("C31", "成交额沿用前一日", bad,
+                       "有成交、amount 与上一条记录完全相同但 volume 不同，"
+                       f"说明 amount 是前一日的值。集中在：{days or '无'}", "WARN")
+
+
 def run_checks(raw: RawData) -> tuple[list[CheckResult], pd.DataFrame]:
     d = add_context(raw)
     results: list[CheckResult] = []
@@ -771,6 +791,7 @@ def run_checks(raw: RawData) -> tuple[list[CheckResult], pd.DataFrame]:
     results.append(check_st_name(raw, d))
     results += check_valuation(d)
     results.append(check_one_price_limit(raw, d))
+    results.append(check_stale_amount(d))
     return results, d
 
 
