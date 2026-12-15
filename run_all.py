@@ -59,8 +59,10 @@ def spot_check(d: pd.DataFrame, fac: pd.DataFrame, n: int = 30, seed: int = 0) -
         win = s.loc[(s.index >= start) & (s.index <= row["date"])]
         rev = -(s.loc[row["date"], "adj_close"] / s.loc[prev, "adj_close"] - 1)
         turn = win.loc[win["tradable"], "turn"].mean()
-        if not (np.isclose(rev, row["rev20"], rtol=1e-9, atol=1e-12)
-                and np.isclose(turn, row["turn20"], rtol=1e-9, atol=1e-12)):
+        # 容差 1e-6：pandas 的 rolling 是在整列上滑动累加/相减，会积累 1e-7 量级的相对浮点误差
+        # （真实数据上实测 6e-8 ~ 2e-7）；窗口或停牌处理写错的误差是百分之几以上，远大于这个容差
+        if not (np.isclose(rev, row["rev20"], rtol=1e-6, atol=1e-12)
+                and np.isclose(turn, row["turn20"], rtol=1e-6, atol=1e-12)):
             bad.append(f"{row['date']:%Y-%m-%d} {row['code']}")
     return not bad, f"抽样 {len(sample)} 个，不一致 {len(bad)} 个 {bad[:3]}"
 
@@ -229,7 +231,9 @@ def main(argv=None) -> int:
         "由 `python run_all.py` 生成，请勿手改。\n",
         "## 样本\n",
         f"- 调仓：{len(n_pool)} 个月（{n_pool.index.min():%Y-%m} 至 {n_pool.index.max():%Y-%m} 的月末），"
-        "每月末收盘后算因子，次日按成交均价买入，下个月末的次日按成交均价卖出。",
+        "每月末收盘后算因子，次日按成交均价买入，下个月末的次日按成交均价卖出。"
+        f"均价口径有收益的是其中 {n_eval.size} 个月（最后一期的卖出日在样本之后，"
+        "均价口径没有收益，只有收盘价口径有）。",
         f"- 股票池：每月平均入池 {n_pool.mean():.0f} 只（剔除规则见 `results/clean/clean_report.md`），"
         f"因子和下月收益都不缺失的平均 {n_eval.mean():.0f} 只。",
         f"- 两个因子截面 Rank 相关的月均值：{corr:.3f}。",

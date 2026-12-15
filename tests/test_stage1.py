@@ -182,6 +182,15 @@ def test_costs():
     assert r3.loc[m2, "n"] == 1 and close(r3.loc[m2, "gross"], 0.2)
     assert close(r3.loc[m2, "buy"], 1 - 0.65 / 1.2)
 
+    # 整月收益都缺失的月份（如均价口径最后一期）不计入：不能当成空仓、收益 0
+    m3 = pd.Timestamp("2020-03-31")
+    p4 = pd.concat([p, pd.DataFrame({"date": [m3, m3], "code": ["s1", "s2"],
+                                     "ret_vwap": [np.nan, np.nan], "delisted": [False, False]})],
+                   ignore_index=True)
+    r4 = backtest.run_portfolio(p4, pd.concat([members, pd.Series([True, True])],
+                                              ignore_index=True), "ret_vwap")
+    assert list(r4["date"]) == [m1, m2]
+
     # 印花税减半之后
     assert close(backtest.sell_cost_rate("2023-08-28"), 0.001 + 0.0005)
     assert close(backtest.sell_cost_rate("2023-08-25"), 0.002)

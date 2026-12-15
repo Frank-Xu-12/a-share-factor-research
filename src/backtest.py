@@ -72,7 +72,10 @@ def run_portfolio(panel: pd.DataFrame, members: pd.Series, ret_col: str,
     sub = panel.loc[members.fillna(False).astype(bool) & panel[ret_col].notna(),
                     ["date", "code", ret_col, dcol]]
     by_date = dict(tuple(sub.groupby("date", sort=False)))
-    for date in sorted(panel["date"].unique()):
+    # 只回测有收益数据的月份：例如均价口径的最后一期（卖出日在样本之后）整月收益缺失，
+    # 不能当成"空仓一个月、收益 0"算进绩效
+    valid = panel.loc[panel[ret_col].notna(), "date"].unique()
+    for date in sorted(valid):
         g = by_date.get(date)
         if g is None:
             # 这个月组合为空（极端情况）：持有现金，收益 0，之前的持仓全部卖出
