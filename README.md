@@ -36,14 +36,17 @@ python src/download_shares.py    # 下载季度总股本（BaoStock，十几个�
 python src/clean.py              # 清洗 → data/clean/（日线面板、月末股票池、下月收益）+ results/clean/clean_report.md
 python tests/test_clean.py       # 用构造数据测试清洗（不需要网络）
 python scripts/recheck_days.py 2022-07-20   # 重新下载某天并与已存数据比对
-# python run_all.py              # 待完成
+python run_all.py                # 第一阶段：因子 → IC → 分组回测 → 对照实验 → results/stage1/stage1_report.md
+python tests/test_stage1.py      # 用构造数据测试因子、IC、回测（含未来函数检查，不需要网络）
 ```
 
 ## 目录结构
 
 ```
 config.py        参数集中配置
-src/             下载、清洗、因子、评估、回测模块（开发中）
+src/             下载、清洗（clean.py）、因子（factors.py）、评估（evaluate.py）、回测（backtest.py）
+run_all.py       第一阶段一键运行
+docs/            逐段讲解（clean_explained.md、stage1_explained.md）
 tests/           测试（构造数据，不依赖网络）
 notebooks/       报告与图表
 results/         输出的图和表
