@@ -185,6 +185,55 @@ def test_index_returns():
     print("test_index_returns 通过")
 
 
+def test_rank_members():
+    dates = pd.to_datetime(["2020-05-29", "2020-06-30", "2020-07-31", "2020-12-31"])
+    rows = []
+    for i, d in enumerate(dates):
+        for k, c in enumerate(["A", "B", "C", "D", "E"]):
+            cap = {"A": 50, "B": 40, "C": 30, "D": 20, "E": 10}[c]
+            if c == "E" and d >= pd.Timestamp("2020-06-30"):
+                cap = 100                       # E 6 月起变成最大
+            rows.append(dict(date=d, code=c, ex_st=(c == "B" and i == 3), ex_new=False,
+                             ex_cdr=False, mktcap=float(cap)))
+    pool = pd.DataFrame(rows)
+    with patched(UNIVERSE_CAP_AVG_MONTHS=2):
+        m = stage2.rank_members(pool, 2, 3)
+    got = {d: sorted(g["code"]) for d, g in m.groupby("date")}
+    # 5 月（第一个月）：按 50,40,30,20,10 排，第 2~3 名 = B、C
+    assert got[dates[0]] == ["B", "C"]
+    # 6 月调整：E 两个月平均 (10+100)/2 = 55 → 排第 1；第 2~3 名 = A、B
+    assert got[dates[1]] == ["A", "B"]
+    # 7 月不调整，沿用 6 月
+    assert got[dates[2]] == ["A", "B"]
+    # 12 月调整：B 是 ST 不合格；E 100、A 50、C 30 → 第 2~3 名 = A、C
+    assert got[dates[3]] == ["A", "C"]
+    print("test_rank_members 通过")
+
+
+def test_futures_legs():
+    cal = pd.bdate_range("2021-01-25", "2021-04-30")
+    t, t1 = pd.Timestamp("2021-01-29"), pd.Timestamp("2021-02-26")
+    rows = []
+    for d in cal:
+        # 合约 2102 在 2021-02-19 到期；2103 在 2021-03-19 到期；2104 在 4-16 到期
+        for sym, last in (("IM2102", "2021-02-19"), ("IM2103", "2021-03-19"), ("IM2104", "2021-04-16")):
+            if d <= pd.Timestamp(last):
+                px = 100.0 + (d - cal[0]).days * 0.1 + int(sym[-1])
+                rows.append(dict(date=d, symbol=sym, open=px - 1, high=px + 1, low=px - 1,
+                                 close=px + 1))
+    fut = pd.DataFrame(rows)
+    r = stage2.futures_period_returns(fut, cal, [t, t1, pd.Timestamp("2021-03-31")])
+    # b = 2-01，s = 3-01：2102 在 s 前到期，选 2103；价格 (开+高+低+收)/4 = px
+    b, s_ = pd.Timestamp("2021-02-01"), pd.Timestamp("2021-03-01")
+    px = lambda d, k: 100.0 + (d - cal[0]).days * 0.1 + k  # noqa: E731
+    assert r.loc[t, "contract_vwap"] == "IM2103"
+    assert close(r.loc[t, "fut_vwap"], px(s_, 3) / px(b, 3) - 1)
+    # 收盘口径：t 开、t1 平，t1 = 2-26 时 2102 已到期 → 也是 2103，用收盘价 px + 1
+    assert r.loc[t, "contract_close"] == "IM2103"
+    assert close(r.loc[t, "fut_close"], (px(t1, 3) + 1) / (px(t, 3) + 1) - 1)
+    print("test_futures_legs 通过")
+
+
 # ---------------------------------------------------------------------------
 # 端到端：模拟数据跑 run_stage2 两步
 # ---------------------------------------------------------------------------
@@ -217,6 +266,12 @@ def make_fake(tmp: Path):
     me = s[s >= "2017-01-01"].groupby(s.dt.to_period("M")).max().tolist()
     pool = pd.DataFrame([(t, c) for t in me for c in codes], columns=["date", "code"])
     pool["in_pool"] = True
+    pool["ex_st"] = False
+    pool["ex_new"] = False
+    pool["ex_cdr"] = False
+    # 总市值：前 480 只大、后 80 只小，排名区间 1~480 正好选中前 480 只
+    cap = {c: (1e10 if i < 480 else 1e8) * (1 + i % 7) for i, c in enumerate(codes)}
+    pool["mktcap"] = pool["code"].map(cap)
     pool.to_parquet(clean / "pool.parquet", index=False)
 
     # 下月收益：埋入换手率和反转的信号（低换手、近期跌得多的股票下月更好）
@@ -235,13 +290,7 @@ def make_fake(tmp: Path):
     fwd["delisted_close"] = False
     fwd.to_parquet(clean / "fwd_returns.parquet", index=False)
 
-    # 成分股：前 480 只，2020 年 6 月起换掉 30 只
-    mem = []
-    for t in me:
-        cs = codes[:480] if t < pd.Timestamp("2020-06-30") else codes[30:510]
-        mem += [(t.strftime("%Y-%m-%d"), "2016-12-12", c, "x") for c in cs]
-    pd.DataFrame(mem, columns=["date", "updateDate", "code", "code_name"]).to_parquet(
-        raw / "zz500.parquet", index=False)
+    mem = [(t.strftime("%Y-%m-%d"), "2016-12-12", c, "x") for t in me for c in codes[:480]]
 
     # 指数：月末收盘的月收益 = 成分股 ret_close 等权 − 0.3%（模拟市值加权的差别）
     memdf = pd.DataFrame(mem, columns=["date", "u", "code", "n"])
@@ -255,18 +304,34 @@ def make_fake(tmp: Path):
         lvl[nxt[t]] = v
     lvl = lvl.ffill().bfill()
     pd.DataFrame({"date": days.strftime("%Y-%m-%d"), "open": lvl.values, "high": lvl.values,
-                  "low": lvl.values, "close": lvl.values, "preclose": lvl.shift(1).bfill().values}
-                 ).to_parquet(raw / "index" / f"{config.BENCH_INDEX}.parquet", index=False)
+                  "low": lvl.values, "close": lvl.values}
+                 ).to_parquet(raw / "index" / "sh.000852.parquet", index=False)
+
+    # 期货：2020-01 起有合约，每个合约到期月第三个星期五到期，价格 = 指数 × (1 − 8% × 剩余天数/365)
+    rows = []
+    for p in pd.period_range("2020-01", "2024-09", freq="M"):
+        first = p.to_timestamp()
+        expiry = first + pd.Timedelta(days=(4 - first.weekday()) % 7 + 14)
+        live = days[(days >= first - pd.DateOffset(months=2)) & (days <= expiry)
+                    & (days >= pd.Timestamp("2020-01-02"))]
+        for dd in live:
+            px = lvl[dd] * (1 - 0.08 * (expiry - dd).days / 365)
+            rows.append(dict(date=dd.strftime("%Y-%m-%d"), symbol=f"IM{p.strftime('%y%m')}",
+                             variety="IM", open=px, high=px, low=px, close=px))
+    pd.DataFrame(rows).to_parquet(raw / "futures.parquet", index=False)
     return clean, raw
 
 
 def test_end_to_end():
     import run_stage2
-    with tempfile.TemporaryDirectory() as tmp, patched(IS_END="2021-12-31"):
+    bms = {"zz1000": {"name": "中证1000", "index": "sh.000852", "future": "IM", "rank": (1, 480)}}
+    with tempfile.TemporaryDirectory() as tmp, patched(IS_END="2021-12-31", BENCHMARKS=bms,
+                                                       UNIVERSE_CAP_AVG_MONTHS=1):
         tmp = Path(tmp)
         clean, raw = make_fake(tmp)
         out = tmp / "out"
-        args = ["--clean-dir", str(clean), "--raw-dir", str(raw), "--out-dir", str(out)]
+        args = ["--bench", "zz1000", "--clean-dir", str(clean), "--raw-dir", str(raw),
+                "--out-dir", str(out)]
         assert run_stage2.main(["--phase", "is"] + args) == 0, "样本内阶段自检没有全部通过"
         sel = json.loads((out / "selection.json").read_text(encoding="utf-8"))
         assert "turn20" in sel["selected"] and "rev20" in sel["selected"], sel
@@ -275,6 +340,12 @@ def test_end_to_end():
         assert run_stage2.main(["--phase", "oos"] + args) == 0, "样本外阶段自检没有全部通过"
         m = pd.read_csv(out / "monthly_oos.csv", parse_dates=["date"])
         assert m["date"].max() > pd.Timestamp("2021-12-31")
+        # 2020 年以前没有期货，用指数 + 固定贴水；之后用期货，贴水收敛约年化 8%
+        assert (m.loc[m["date"] < "2019-12-01", "hedge_src"] == "指数+固定贴水").all()
+        fm = m[m["date"] >= "2020-01-31"]
+        assert (fm["hedge_src"] == "期货").all()
+        ann = fm["basis_cost"].mean() * 12
+        assert 0.06 < ann < 0.10, ann
         # 样本内部分两次运行结果必须完全一样（截面运算只用当月数据）
         a = m_is.set_index("date")["net"]
         b = m.set_index("date")["net"].reindex(a.index)
@@ -294,5 +365,7 @@ if __name__ == "__main__":
     test_composite_and_top()
     test_select_factors()
     test_index_returns()
+    test_rank_members()
+    test_futures_legs()
     test_end_to_end()
     print("全部通过")

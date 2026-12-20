@@ -1,11 +1,11 @@
-"""第二阶段：成分股样本、因子预处理、合成、选股、对冲收益与绩效。
+"""第二阶段：选股范围、因子预处理、合成、选股、期货对冲与绩效。
 
 流程（每个月末 t）：
-    1. 样本 = 第一阶段股票池（in_pool）∩ t 当天的中证500 成分股；
+    1. 样本 = 第一阶段股票池（in_pool）∩ 指数近似成分股（rank_members：总市值排名区间，半年调整）；
     2. 每个因子在这个截面上：1%/99% 缩尾 → 标准化 → 对 size 做回归取残差 → 再标准化（列名 <因子>_n）；
     3. 合成得分 = 入选因子 × 方向 的等权平均（至少 COMPOSITE_MIN_FACTORS 个不缺失）；
     4. 选合成得分最高的 TOP_N 只，等权持有到下个月，交易与成本沿用第一阶段的 backtest.run_portfolio；
-    5. 指数增强超额 = 组合净收益 − 中证500 同期收益；对冲收益 = 超额 − 年化贴水 / 12。
+    5. 对冲：卖出等市值的股指期货，按中金所真实合约价格计算空头收益（含基差收敛和每月换合约）。
 
 全部截面运算都只用 t 这一个月的数据（不用全样本均值、标准差），所以不会把未来信息带进来。
 """
@@ -37,12 +37,96 @@ def load_members(raw_dir: Path) -> pd.DataFrame:
     return m[["date", "code"]].drop_duplicates()
 
 
-def load_index(raw_dir: Path) -> pd.DataFrame:
-    idx = pd.read_parquet(raw_dir / "index" / f"{config.BENCH_INDEX}.parquet")
+def load_index(raw_dir: Path, code: str) -> pd.DataFrame:
+    """指数日线（download_akshare.py 或 download_index.py 产出）：date、open、high、low、close。"""
+    idx = pd.read_parquet(raw_dir / "index" / f"{code}.parquet")
     idx["date"] = pd.to_datetime(idx["date"])
-    for c in ("open", "high", "low", "close", "preclose"):
+    for c in ("open", "high", "low", "close"):
         idx[c] = pd.to_numeric(idx[c], errors="coerce")
     return idx.sort_values("date", ignore_index=True)
+
+
+def rank_members(pool: pd.DataFrame, lo: int, hi: int) -> pd.DataFrame:
+    """用总市值排名近似指数成分股，返回 date、code（每个月末一份名单）。
+
+    每年 UNIVERSE_REBALANCE_MONTHS（6 月、12 月）的月末，以及样本第一个月末：
+      合格 = 非 ST、上市满一年、非 CDR、有总市值；
+      排名依据 = 过去 UNIVERSE_CAP_AVG_MONTHS 个月末总市值的平均值（中证指数用过去一年日均市值，这里用月末近似）；
+      取第 lo~hi 名。名单一直用到下一次调整，中间不变（和真实指数一样半年调一次）。
+    只用 t 及以前的数据。真实指数还考虑成交额、有缓冲区规则，所以只是近似。
+    """
+    p = pool[["date", "code", "ex_st", "ex_new", "ex_cdr", "mktcap"]].sort_values(["code", "date"])
+    p["cap_avg"] = p.groupby("code")["mktcap"].transform(
+        lambda x: x.rolling(config.UNIVERSE_CAP_AVG_MONTHS, min_periods=1).mean())
+    dates = sorted(p["date"].unique())
+    rebal = [d for d in dates if pd.Timestamp(d).month in config.UNIVERSE_REBALANCE_MONTHS]
+    rebal = sorted(set(rebal) | {dates[0]})
+    out, current = [], None
+    by_date = dict(tuple(p.groupby("date")))
+    for d in dates:
+        if d in rebal:
+            g = by_date[d]
+            ok = ~g["ex_st"] & ~g["ex_new"] & ~g["ex_cdr"] & g["cap_avg"].notna()
+            r = g.loc[ok, "cap_avg"].rank(ascending=False, method="first")
+            current = g.loc[r[(r >= lo) & (r <= hi)].index, "code"].tolist()
+        out.append(pd.DataFrame({"date": d, "code": current}))
+    return pd.concat(out, ignore_index=True)
+
+
+def load_futures(raw_dir: Path, variety: str) -> pd.DataFrame:
+    """中金所某品种全部合约的日线（download_akshare.py 产出）。"""
+    path = raw_dir / "futures.parquet"
+    if not path.exists():
+        return pd.DataFrame(columns=["date", "symbol", "open", "high", "low", "close"])
+    f = pd.read_parquet(path)
+    f = f[f["variety"] == variety].copy()
+    f["date"] = pd.to_datetime(f["date"])
+    return f[["date", "symbol", "open", "high", "low", "close"]].sort_values(["symbol", "date"])
+
+
+def futures_period_returns(fut: pd.DataFrame, cal: pd.DatetimeIndex, month_ends) -> pd.DataFrame:
+    """每个月末 t：期货空头在持有期内实际持有的合约和它的收益，两种口径与组合对齐。
+
+    均价口径：t 次日 b 开仓、t1 次日 s 平仓，价格用当天 (开+高+低+收)/4；
+    收盘口径：t 收盘开仓、t1 收盘平仓。
+    合约选择：b 当天有行情、且最后交易日 >= s 的合约里，最后交易日最早的那个
+    （通常是下月合约）。整个持有期只持有这一个合约，到期前不用移仓；下个月重新选，
+    所以"换月"就是每月平旧开新，基差收敛（贴水）自然体现在价格变化里。
+    期货还没上市的月份为缺失，由调用方用"指数 + 固定贴水"代替。
+    """
+    cols = ["fut_vwap", "contract_vwap", "fut_close", "contract_close"]
+    me = pd.DatetimeIndex(pd.to_datetime(sorted(month_ends)))
+    if fut.empty:
+        return pd.DataFrame(np.nan, index=me[:-1], columns=cols)
+    last_day = fut.groupby("symbol")["date"].max()
+    px = fut.assign(ohlc4=fut[["open", "high", "low", "close"]].mean(axis=1)) \
+        .set_index(["date", "symbol"])
+    rows = []
+
+    def pick(open_day, close_day):
+        if open_day is None or close_day is None:
+            return None
+        live = px.xs(open_day, level="date").index if open_day in px.index.get_level_values(0) else []
+        cand = [c for c in live if last_day[c] >= close_day]
+        return min(cand, key=lambda c: last_day[c]) if cand else None
+
+    def nxt(day):
+        i = cal.searchsorted(day, side="right")
+        return cal[i] if i < len(cal) else None
+
+    for t, t1 in zip(me[:-1], me[1:]):
+        row = {"date": t}
+        b, s = nxt(t), nxt(t1)
+        c = pick(b, s)
+        ok = c is not None and (s, c) in px.index
+        row["contract_vwap"] = c
+        row["fut_vwap"] = px.loc[(s, c), "ohlc4"] / px.loc[(b, c), "ohlc4"] - 1 if ok else np.nan
+        c2 = pick(t, t1)
+        ok2 = c2 is not None and (t1, c2) in px.index
+        row["contract_close"] = c2
+        row["fut_close"] = px.loc[(t1, c2), "close"] / px.loc[(t, c2), "close"] - 1 if ok2 else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("date")[cols]
 
 
 def index_period_returns(idx: pd.DataFrame, month_ends) -> pd.DataFrame:
@@ -67,10 +151,10 @@ def index_period_returns(idx: pd.DataFrame, month_ends) -> pd.DataFrame:
 
 
 def add_membership(panel: pd.DataFrame, members: pd.DataFrame) -> pd.DataFrame:
-    """panel 加一列 in_zz500：t 当天是否在中证500 成分股名单里。"""
+    """panel 加一列 in_universe：t 当天是否在选股范围（成分股名单）里。"""
     key = pd.MultiIndex.from_frame(members[["date", "code"]])
     p = panel.copy()
-    p["in_zz500"] = pd.MultiIndex.from_frame(p[["date", "code"]]).isin(key)
+    p["in_universe"] = pd.MultiIndex.from_frame(p[["date", "code"]]).isin(key)
     return p
 
 
@@ -150,15 +234,31 @@ def select_top(panel: pd.DataFrame, score: pd.Series, n: int) -> pd.Series:
 # 4. 组合、对冲、绩效
 # ---------------------------------------------------------------------------
 def strategy_returns(panel: pd.DataFrame, members: pd.Series, ret_col: str,
-                     idx_ret: pd.DataFrame, cost_mult: float = 1.0) -> pd.DataFrame:
-    """每月：组合毛/净收益、换手、成本、持股数、指数收益、超额、各档贴水下的对冲收益。"""
+                     idx_ret: pd.DataFrame, fut_ret: pd.DataFrame | None = None,
+                     cost_mult: float = 1.0) -> pd.DataFrame:
+    """每月：组合毛/净收益、换手、成本、持股数、指数收益、超额、对冲收益。
+
+    hedge     主结果：组合净收益 − 实际期货合约收益 − 期货开平仓成本。
+              期货未上市的月份用 指数收益 + MAIN_DISCOUNT/12 代替（hedge_src 标明）。
+    hedge_d%  敏感性：组合净收益 − 指数收益 − d/12（固定年化贴水 d，不扣期货成本）。
+    basis_cost = 期货收益 − 指数收益：对冲实际多付（贴水收敛）或少付的部分。
+    """
     port = backtest.run_portfolio(panel, members, ret_col, cost_mult).set_index("date")
-    icol = "idx_close" if ret_col.startswith("ret_close") else "idx_vwap"
-    port["index"] = idx_ret[icol].reindex(port.index)
+    close_mode = ret_col.startswith("ret_close")
+    port["index"] = idx_ret["idx_close" if close_mode else "idx_vwap"].reindex(port.index)
     port["excess"] = port["net"] - port["index"]
     for d in config.HEDGE_DISCOUNTS:
         port[f"hedge_{d:.0%}"] = port["excess"] - d / 12
-    port["hedge_main_cap80"] = config.STOCK_WEIGHT * port[f"hedge_{config.MAIN_DISCOUNT:.0%}"]
+    if fut_ret is None:
+        fut_ret = pd.DataFrame(index=port.index, columns=["fut_vwap", "fut_close"], dtype=float)
+    f = fut_ret["fut_close" if close_mode else "fut_vwap"].reindex(port.index).astype(float)
+    has_fut = f.notna()
+    port["hedge_src"] = np.where(has_fut, "期货", "指数+固定贴水")
+    port["fut"] = f.where(has_fut, port["index"] + config.MAIN_DISCOUNT / 12)
+    port["basis_cost"] = port["fut"] - port["index"]
+    port["fut_cost"] = 2 * config.FUTURES_COST_PER_SIDE * cost_mult
+    port["hedge"] = port["net"] - port["fut"] - port["fut_cost"]
+    port["hedge_cap80"] = config.STOCK_WEIGHT * port["hedge"]
     return port
 
 
@@ -169,14 +269,14 @@ def perf(r: pd.Series) -> dict:
     return s
 
 
-def strategy_table(port: pd.DataFrame) -> pd.DataFrame:
-    rows = [("组合（净）", port["net"]), ("中证500", port["index"]),
-            ("指数增强超额", port["excess"])]
-    rows += [(f"对冲（贴水 {d:.0%}）", port[f"hedge_{d:.0%}"]) for d in config.HEDGE_DISCOUNTS]
-    rows.append((f"对冲（贴水 {config.MAIN_DISCOUNT:.0%}，{config.STOCK_WEIGHT:.0%} 仓位折算）",
-                 port["hedge_main_cap80"]))
+def strategy_table(port: pd.DataFrame, index_name: str = "指数") -> pd.DataFrame:
+    rows = [("组合（净）", port["net"]), (index_name, port["index"]),
+            ("指数增强超额", port["excess"]),
+            ("对冲（期货实际价格）", port["hedge"]),
+            (f"对冲（期货，{config.STOCK_WEIGHT:.0%} 仓位折算）", port["hedge_cap80"])]
+    rows += [(f"对冲（指数 + 贴水 {d:.0%}）", port[f"hedge_{d:.0%}"]) for d in config.HEDGE_DISCOUNTS]
     out = pd.DataFrame([{"序列": name, **perf(r)} for name, r in rows])
-    is_port = out["序列"] != "中证500"
+    is_port = out["序列"] != index_name
     out.loc[is_port, "月均单边换手"] = float(port["sell"].iloc[1:].mean())
     out.loc[is_port, "平均持股数"] = float(port["n"].mean())
     return out

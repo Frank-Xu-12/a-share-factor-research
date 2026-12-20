@@ -1,18 +1,20 @@
-"""第二阶段一键运行：中证500 成分股内的多因子选股 + 股指期货对冲。
+"""第二阶段一键运行：指数区间内的多因子选股 + 股指期货对冲。
 
-分两步运行，中间提交一次 git，提交记录就是"样本外结果出来之前方法已经定死"的证据：
+两个版本（config.BENCHMARKS）：--bench zz1000（中证1000 区间 + IM，主版本）、--bench zz500（中证500 + IC）。
+每个版本分两步运行，中间提交一次 git，提交记录就是"样本外结果出来之前方法已经定死"的证据：
 
-    python run_stage2.py --phase is     # 只用样本内（信号月 <= config.IS_END）：
-                                        #   单因子报告、按事先规则选因子、样本内策略与对照实验，
-                                        #   写 results/stage2/selection.json
+    python run_stage2.py --phase is --bench zz1000    # 只用样本内（信号月 <= config.IS_END）：
+                                                      #   单因子报告、按事先规则选因子、样本内策略与对照实验，
+                                                      #   写 results/stage2/zz1000/selection.json
+    python run_stage2.py --phase is --bench zz500
     git add results/stage2 && git commit -m "第二阶段样本内结果与因子取舍"
-    python run_stage2.py --phase oos    # 读 selection.json（并核对它与样本内重新推出的结果一致），
-                                        #   全样本跑一次，分样本内 / 样本外 / 全样本报告
+    python run_stage2.py --phase oos --bench zz1000   # 读 selection.json 并核对，全样本跑一次
+    python run_stage2.py --phase oos --bench zz500
 
-输入：data/clean/{daily,pool,fwd_returns}.parquet（clean.py）、
-      data/raw/zz500.parquet、data/raw/index/sh.000905.parquet（download_index.py）、
+输入：data/clean/{daily,pool,fwd_returns}.parquet（clean.py，pool 需含总市值）、
+      data/raw/index/<指数>.parquet、data/raw/futures.parquet（download_akshare.py）、
       data/raw/profit/（download_shares.py，只用于 EP 时点检查）
-输出：results/stage2/（上传 GitHub，数字可复算）
+输出：results/stage2/<版本>/（上传 GitHub，数字可复算）
 """
 
 import argparse
@@ -152,11 +154,12 @@ def selection_from(ic_tab: pd.DataFrame) -> list[str]:
 # ---------------------------------------------------------------------------
 # 策略与实验
 # ---------------------------------------------------------------------------
-def run_strategy(sample, selected, idx_ret, ret_col=None, top_n=None, cost_mult=1.0):
+def run_strategy(sample, selected, rets, ret_col=None, top_n=None, cost_mult=1.0):
+    """rets = (指数持有期收益, 期货持有期收益)。"""
     ret_col = ret_col or config.MAIN_RET
     score = stage2.composite(sample, selected)
     members = stage2.select_top(sample, score, top_n or config.TOP_N)
-    return stage2.strategy_returns(sample, members, ret_col, idx_ret, cost_mult)
+    return stage2.strategy_returns(sample, members, ret_col, rets[0], rets[1], cost_mult)
 
 
 def split_periods(port: pd.DataFrame) -> dict:
@@ -168,14 +171,13 @@ def split_periods(port: pd.DataFrame) -> dict:
 
 
 def compact(port: pd.DataFrame) -> dict:
-    main = f"hedge_{config.MAIN_DISCOUNT:.0%}"
-    h, ex = stage2.perf(port[main]), stage2.perf(port["excess"])
+    h, ex = stage2.perf(port["hedge"]), stage2.perf(port["excess"])
     return {"超额年化": ex["年化收益"], "超额夏普": ex["夏普"], "超额最大回撤": ex["最大回撤"],
             "对冲年化": h["年化收益"], "对冲夏普": h["夏普"], "对冲最大回撤": h["最大回撤"],
             "月均单边换手": float(port["sell"].iloc[1:].mean()), "月数": len(port)}
 
 
-def plot_strategy(port: pd.DataFrame, path: Path) -> None:
+def plot_strategy(port: pd.DataFrame, path: Path, bench: str) -> None:
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -189,13 +191,15 @@ def plot_strategy(port: pd.DataFrame, path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True,
                                    gridspec_kw={"height_ratios": [3, 2]})
     ax1.plot(x, nav(port["net"]), color="tab:blue", label="Portfolio (net)")
-    ax1.plot(x, nav(port["index"]), color="grey", ls="--", label="CSI 500")
+    ax1.plot(x, nav(port["index"]), color="grey", ls="--", label=bench)
     ax1.set_ylabel("NAV")
     ax1.legend(fontsize=9)
     ax1.grid(alpha=0.3)
-    ax1.set_title(f"Top {config.TOP_N} in CSI 500 by composite score")
+    ax1.set_title(f"Top {config.TOP_N} in {bench} universe by composite score")
+    ax2.plot(x, nav(port["hedge"]), color="black", lw=1.8, label="Hedged with futures (actual prices)")
     for d, c in zip(config.HEDGE_DISCOUNTS, ("tab:green", "tab:orange", "tab:red")):
-        ax2.plot(x, nav(port[f"hedge_{d:.0%}"]), color=c, label=f"Hedged, basis {d:.0%}/yr")
+        ax2.plot(x, nav(port[f"hedge_{d:.0%}"]), color=c, lw=0.9, ls="--",
+                 label=f"Index short + {d:.0%}/yr basis")
     ax2.set_ylabel("Hedged NAV")
     ax2.legend(fontsize=9)
     ax2.grid(alpha=0.3)
@@ -215,13 +219,15 @@ def plot_strategy(port: pd.DataFrame, path: Path) -> None:
 # 主流程
 # ---------------------------------------------------------------------------
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="第二阶段：中证500 对冲多因子")
+    parser = argparse.ArgumentParser(description="第二阶段：指数区间内多因子选股 + 股指期货对冲")
     parser.add_argument("--phase", choices=("is", "oos"), required=True)
+    parser.add_argument("--bench", choices=tuple(config.BENCHMARKS), default=config.MAIN_BENCH)
     parser.add_argument("--clean-dir", type=Path, default=config.CLEAN_DIR)
     parser.add_argument("--raw-dir", type=Path, default=config.RAW_DIR)
-    parser.add_argument("--out-dir", type=Path, default=config.RESULTS_DIR / "stage2")
+    parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args(argv)
-    out = args.out_dir
+    bm = config.BENCHMARKS[args.bench]
+    out = args.out_dir or config.RESULTS_DIR / "stage2" / args.bench
     out.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     is_end = pd.Timestamp(config.IS_END)
@@ -234,10 +240,14 @@ def main(argv=None) -> int:
         df["code"] = df["code"].astype("str")
     fwd["next_date"] = pd.to_datetime(fwd["next_date"])
     d = fs2.load_daily(args.clean_dir)
-    members = stage2.load_members(args.raw_dir)
-    idx_ret = stage2.index_period_returns(stage2.load_index(args.raw_dir),
-                                          sorted(pool["date"].unique()))
     month_ends = sorted(pool["date"].unique())
+    members = stage2.rank_members(pool, *bm["rank"])
+    idx = stage2.load_index(args.raw_dir, bm["index"])
+    idx_ret = stage2.index_period_returns(idx, month_ends)
+    fut_ret = stage2.futures_period_returns(stage2.load_futures(args.raw_dir, bm["future"]),
+                                            pd.DatetimeIndex(idx["date"]), month_ends)
+    fut_ret.to_csv(out / "futures_legs.csv", encoding="utf-8-sig")
+    rets = (idx_ret, fut_ret)
 
     print("计算因子 ...")
     fac = fs2.compute_all(d, month_ends)
@@ -246,7 +256,7 @@ def main(argv=None) -> int:
 
     def build(fac_, mem):
         p = stage2.add_membership(evaluate.build_panel(pool, fwd, fac_), mem)
-        p = p[p["in_zz500"]].reset_index(drop=True)
+        p = p[p["in_universe"]].reset_index(drop=True)
         if args.phase == "is":
             p = p[p["date"] <= is_end].reset_index(drop=True)
         return stage2.preprocess(p, fs2.ALL_FACTORS)
@@ -264,14 +274,28 @@ def main(argv=None) -> int:
     # ---------------- 自检 ----------------
     checks = [("抽样复算新因子", spot_ok, spot_text)]
     nm = members.groupby("date").size()
-    checks.append(("每月成分股 450~510 只", bool(nm.between(450, 510).all()),
+    size = bm["rank"][1] - bm["rank"][0] + 1
+    checks.append((f"每月选股范围接近 {size} 只", bool(nm.between(0.9 * size, size).all()),
                    f"最少 {nm.min()}，最多 {nm.max()}"))
     ew = fwd.merge(members, on=["date", "code"]).groupby("date")["ret_close"].mean()
     both = pd.concat([ew, idx_ret["idx_close"]], axis=1).dropna()
     rho = float(both.corr().iloc[0, 1])
     gap = float((both.iloc[:, 0] - both.iloc[:, 1]).mean())
-    checks.append(("成分股等权收益与指数月收益相关 > 0.95", rho > 0.95,
-                   f"相关 {rho:.4f}，月均差 {gap:.2%}（等权与市值加权之差 + 分红）"))
+    checks.append((f"市值排名近似的范围（等权）与{bm['name']}月收益相关 > 0.9", rho > 0.9,
+                   f"相关 {rho:.4f}，月均差 {gap:.2%}（近似误差 + 等权与市值加权之差 + 分红）"))
+    has_f = fut_ret["fut_vwap"].notna()
+    first_f = fut_ret.index[has_f].min() if has_f.any() else None
+    checks.append((f"{bm['future']} 上市后每个月都找到了持有合约",
+                   bool(has_f.any() and has_f[fut_ret.index >= first_f].iloc[:-1].all()),
+                   f"有期货的信号月 {int(has_f.sum())} 个，从 "
+                   f"{first_f:%Y-%m} 起" if first_f is not None else "没有期货数据"))
+    true_path = args.raw_dir / "zz500.parquet"
+    if args.bench == "zz500" and true_path.exists():
+        tm = stage2.load_members(args.raw_dir)
+        ov = members.merge(tm, on=["date", "code"]).groupby("date").size() / \
+            tm.groupby("date").size()
+        checks.append(("（参考）市值排名近似与 BaoStock 真实中证500 名单的重合度", True,
+                       f"月均 {ov.mean():.1%}，最低 {ov.min():.1%}"))
     worst = 0.0
     for f in fs2.ALL_FACTORS:
         for _, g in sample.groupby("date"):
@@ -296,7 +320,7 @@ def main(argv=None) -> int:
     selected = selection_from(ic_tab)
     sel_path = out / "selection.json"
     if args.phase == "is":
-        sel = {"is_end": config.IS_END, "rule": f"市值中性后、乘方向的 RankIC NW t >= "
+        sel = {"bench": args.bench, "is_end": config.IS_END, "rule": f"市值中性后、乘方向的 RankIC NW t >= "
                f"{config.SELECT_MIN_NW_T}", "selected": selected,
                "direction": config.STAGE2_DIRECTION, "top_n": config.TOP_N,
                "min_factors": config.COMPOSITE_MIN_FACTORS}
@@ -307,6 +331,7 @@ def main(argv=None) -> int:
             return 1
         saved = json.loads(sel_path.read_text(encoding="utf-8"))
         same = saved["selected"] == selected and saved["is_end"] == config.IS_END \
+            and saved.get("bench") == args.bench \
             and saved["top_n"] == config.TOP_N
         checks.append(("样本外使用的因子与样本内阶段保存的一致", same,
                        f"保存 {saved['selected']}，重算 {selected}"))
@@ -320,41 +345,43 @@ def main(argv=None) -> int:
 
     # ---------------- 策略 ----------------
     print("组合与对冲 ...")
-    port = run_strategy(sample, selected, idx_ret)
+    port = run_strategy(sample, selected, rets)
     port.to_csv(out / f"monthly_{args.phase}.csv", encoding="utf-8-sig")
-    main = f"hedge_{config.MAIN_DISCOUNT:.0%}"
-    ident = np.allclose(port[main], port["net"] - port["index"] - config.MAIN_DISCOUNT / 12,
-                        equal_nan=True)
-    checks.append(("对冲收益 = 组合净 − 指数 − 贴水/12", bool(ident), ""))
+    ident = np.allclose(port["hedge"], port["net"] - port["fut"] - port["fut_cost"], equal_nan=True)
+    checks.append(("对冲收益 = 组合净 − 期货收益 − 期货成本", bool(ident), ""))
+    fm = port["hedge_src"] == "期货"
+    basis_text = (f"期货对冲 {int(fm.sum())} 个月，期货相对指数的年化额外成本（贴水收敛）"
+                  f"{port.loc[fm, 'basis_cost'].mean() * 12:.2%}；之前 {int((~fm).sum())} 个月"
+                  f"用指数 + 年化 {config.MAIN_DISCOUNT:.0%} 贴水代替。")
     checks.append(("平均持股数接近 TOP_N", bool(port["n"].mean() > 0.9 * config.TOP_N),
                    f"平均 {port['n'].mean():.1f}（买不进的不买）"))
-    plot_strategy(port, out / f"nav_{args.phase}.png")
+    plot_strategy(port, out / f"nav_{args.phase}.png", bm["name"].replace("中证", "CSI "))
 
     periods = split_periods(port)
-    perf_tabs = {k: stage2.strategy_table(v) for k, v in periods.items()}
+    perf_tabs = {k: stage2.strategy_table(v, bm["name"]) for k, v in periods.items()}
     pd.concat({k: v for k, v in perf_tabs.items()}, names=["区间"]).to_csv(
         out / f"perf_{args.phase}.csv", encoding="utf-8-sig")
     yearly = pd.DataFrame({
         "组合(净)": backtest.yearly_returns(port["net"]),
-        "中证500": backtest.yearly_returns(port["index"]),
+        bm["name"]: backtest.yearly_returns(port["index"]),
         "超额": backtest.yearly_returns(port["excess"]),
-        f"对冲(贴水{config.MAIN_DISCOUNT:.0%})": backtest.yearly_returns(port[main])})
+        "对冲(期货)": backtest.yearly_returns(port["hedge"])})
     yearly.index.name = "年份"
     yearly.to_csv(out / f"yearly_{args.phase}.csv", encoding="utf-8-sig")
 
     print("对照实验 ...")
     exps = [("主结果", port)]
     for n in config.TOP_N_ALT:
-        exps.append((f"持股 {n} 只", run_strategy(sample, selected, idx_ret, top_n=n)))
+        exps.append((f"持股 {n} 只", run_strategy(sample, selected, rets, top_n=n)))
     for m in config.COST_MULTIPLIERS:
         if m != 1.0:
-            exps.append((f"成本 × {m:g}", run_strategy(sample, selected, idx_ret, cost_mult=m)))
-    exps.append(("月末收盘价成交", run_strategy(sample, selected, idx_ret, ret_col="ret_close")))
+            exps.append((f"成本 × {m:g}", run_strategy(sample, selected, rets, cost_mult=m)))
+    exps.append(("月末收盘价成交", run_strategy(sample, selected, rets, ret_col="ret_close")))
     if set(selected) != set(fs2.ALL_FACTORS):
-        exps.append(("不做取舍，7 个因子全用", run_strategy(sample, list(fs2.ALL_FACTORS), idx_ret)))
-    exps.append(("未来函数：因子多看 1 天", run_strategy(sample_lead, selected, idx_ret)))
-    exps.append((f"幸存者偏差：全程用 {last:%Y-%m} 的成分股",
-                 run_strategy(sample_surv, selected, idx_ret)))
+        exps.append(("不做取舍，7 个因子全用", run_strategy(sample, list(fs2.ALL_FACTORS), rets)))
+    exps.append(("未来函数：因子多看 1 天", run_strategy(sample_lead, selected, rets)))
+    exps.append((f"幸存者偏差：全程用 {last:%Y-%m} 的选股范围",
+                 run_strategy(sample_surv, selected, rets)))
     exp_rows = []
     for name, p in exps:
         for k, v in split_periods(p).items():
@@ -368,27 +395,30 @@ def main(argv=None) -> int:
     show_ic["因子"] = show_ic["因子"].map(lambda f: f"{f} {LABEL[f]}")
     show_ic["方向"] = show_ic["方向"].map(lambda v: f"{v:+d}")
     lines = [
-        f"# 第二阶段结果（{title}）：中证500 成分股内多因子选股 + 期货对冲\n",
-        f"由 `python run_stage2.py --phase {args.phase}` 生成，请勿手改。\n",
+        f"# 第二阶段结果（{title}）：{bm['name']}区间内多因子选股 + {bm['future']} 期货对冲\n",
+        f"由 `python run_stage2.py --phase {args.phase} --bench {args.bench}` 生成，请勿手改。\n",
         "## 样本与口径\n",
         f"- 信号月：{sample['date'].min():%Y-%m} 至 {sample['date'].max():%Y-%m}；"
         f"样本内为信号月 <= {config.IS_END[:7]}，之后为样本外。",
-        f"- 选股范围：第一阶段股票池 ∩ 当月末中证500 成分股，平均每月 "
+        f"- 选股范围：第一阶段股票池 ∩ {bm['name']}近似成分股（每年 6、12 月末按过去 12 个月末平均总市值"
+        f"排第 {bm['rank'][0]}~{bm['rank'][1]} 名，非 ST、上市满一年），平均每月 "
         f"{sample.groupby('date').size().mean():.0f} 只。",
         f"- 预处理：每月截面 {config.PRE_WINSOR:.0%}/{1 - config.PRE_WINSOR:.0%} 缩尾 → 标准化 → "
         "对 ln(流通市值) 回归取残差 → 再标准化。",
-        f"- 取舍规则（事先定好，只用样本内）：{'市值中性后、乘方向的 RankIC Newey-West t'} >= "
+        f"- 取舍规则（事先定好，只用样本内）：市值中性后、乘方向的 RankIC Newey-West t >= "
         f"{config.SELECT_MIN_NW_T}。入选：**{', '.join(selected)}**。",
         f"- 组合：合成得分最高的 {config.TOP_N} 只等权，次日均价成交，成本同第一阶段。",
-        f"- 对冲：空等市值中证500 期货，对冲收益 = 组合净收益 − 指数收益 − 年化贴水/12，"
-        f"贴水 {', '.join(f'{x:.0%}' for x in config.HEDGE_DISCOUNTS)} 三档，主结果 "
-        f"{config.MAIN_DISCOUNT:.0%}；另给 {config.STOCK_WEIGHT:.0%} 股票仓位（其余作保证金）折算。",
-        "- 指数收益：均价口径用次日 (开+高+低+收)/4 近似期货调仓价；收盘口径用月末收盘。\n",
+        f"- 对冲（主结果）：t 次日开空、t1 次日平仓，持有最后交易日不早于平仓日的最近 {bm['future']} 合约，"
+        f"价格用中金所当天 (开+高+低+收)/4，每次开平仓成本 {config.FUTURES_COST_PER_SIDE:.2%}。"
+        f"{basis_text}",
+        f"- 敏感性：指数收益 + 固定年化贴水 {', '.join(f'{x:.0%}' for x in config.HEDGE_DISCOUNTS)}；"
+        f"另给 {config.STOCK_WEIGHT:.0%} 股票仓位（其余作期货保证金，按收益 0）折算。",
+        "- 指数收益：均价口径用次日 (开+高+低+收)/4；收盘口径用月末收盘。\n",
         "## 自检\n",
         md_table(pd.DataFrame([(a, "通过" if ok else "**失败**", c) for a, ok, c in checks],
                               columns=["检查", "结果", "说明"])),
         f"EP 时点检查：{pit_text}\n",
-        "## 单因子（样本内，成分股内）\n",
+        f"## 单因子（样本内，{bm['name']}区间内）\n",
         "RankIC 未乘方向；多空、多头超额按预期方向取最好组与最差组。\n",
         md_table(fmt(show_ic)),
         "市值中性后因子的截面 Rank 相关（月均）：\n",
@@ -406,6 +436,7 @@ def main(argv=None) -> int:
     for a, ok, c in checks:
         print(f"[{'通过' if ok else '失败'}] {a}：{c}")
     print(f"EP 时点检查：{pit_text}")
+    print(basis_text)
     for k, tab in perf_tabs.items():
         print(f"\n{k}\n{md_table(fmt(tab))}")
     print(f"\n报告：{out / name}（用时 {time.time() - t0:.0f} 秒）")
