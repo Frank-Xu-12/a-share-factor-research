@@ -455,7 +455,8 @@ def main(argv=None) -> int:
     for k, tab in perf_tabs.items():
         lines += [f"### {k}\n", md_table(fmt(tab))]
     lines += [f"![nav](nav_{args.phase}.png)\n", "### 分年收益\n",
-              md_table(fmt(yearly.reset_index().astype({"年份": "str"}))),
+              md_table(yearly.map(lambda v: "" if pd.isna(v) else f"{v:.2%}")
+                       .reset_index().astype({"年份": "str"})),
               "## 稳健性与对照实验\n", md_table(fmt(exp_tab))]
     name = "stage2_is_report.md" if args.phase == "is" else "stage2_report.md"
     (out / name).write_text("\n".join(lines), encoding="utf-8")
