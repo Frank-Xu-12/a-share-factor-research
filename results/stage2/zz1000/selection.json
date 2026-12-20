@@ -21,5 +21,6 @@
     "bp": 1
   },
   "top_n": 100,
-  "min_factors": 4
+  "min_factors": 4,
+  "hedge_ratio": "beta"
 }
