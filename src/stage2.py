@@ -233,13 +233,20 @@ def select_top(panel: pd.DataFrame, score: pd.Series, n: int) -> pd.Series:
 # ---------------------------------------------------------------------------
 # 4. 组合、对冲、绩效
 # ---------------------------------------------------------------------------
+def proxy_basis(idx_ret: pd.DataFrame, fut_ret: pd.DataFrame) -> pd.DataFrame:
+    """代理品种每月的基差成本 = 期货收益 − 指数收益（两种口径）。"""
+    return pd.DataFrame({"basis_vwap": fut_ret["fut_vwap"] - idx_ret["idx_vwap"],
+                         "basis_close": fut_ret["fut_close"] - idx_ret["idx_close"]})
+
+
 def strategy_returns(panel: pd.DataFrame, members: pd.Series, ret_col: str,
                      idx_ret: pd.DataFrame, fut_ret: pd.DataFrame | None = None,
-                     cost_mult: float = 1.0) -> pd.DataFrame:
+                     cost_mult: float = 1.0, proxy: pd.DataFrame | None = None) -> pd.DataFrame:
     """每月：组合毛/净收益、换手、成本、持股数、指数收益、超额、对冲收益。
 
     hedge     主结果：组合净收益 − 实际期货合约收益 − 期货开平仓成本。
-              期货未上市的月份用 指数收益 + MAIN_DISCOUNT/12 代替（hedge_src 标明）。
+              期货未上市的月份用 指数收益 + 代理品种同期基差成本（proxy_basis）代替，
+              代理也没有时用 指数收益 + MAIN_DISCOUNT/12（hedge_src 标明每月用的是哪种）。
     hedge_d%  敏感性：组合净收益 − 指数收益 − d/12（固定年化贴水 d，不扣期货成本）。
     basis_cost = 期货收益 − 指数收益：对冲实际多付（贴水收敛）或少付的部分。
     """
@@ -253,8 +260,11 @@ def strategy_returns(panel: pd.DataFrame, members: pd.Series, ret_col: str,
         fut_ret = pd.DataFrame(index=port.index, columns=["fut_vwap", "fut_close"], dtype=float)
     f = fut_ret["fut_close" if close_mode else "fut_vwap"].reindex(port.index).astype(float)
     has_fut = f.notna()
-    port["hedge_src"] = np.where(has_fut, "期货", "指数+固定贴水")
-    port["fut"] = f.where(has_fut, port["index"] + config.MAIN_DISCOUNT / 12)
+    pb = (proxy["basis_close" if close_mode else "basis_vwap"].reindex(port.index)
+          if proxy is not None else pd.Series(np.nan, index=port.index))
+    has_proxy = ~has_fut & pb.notna()
+    port["hedge_src"] = np.select([has_fut, has_proxy], ["期货", "指数+代理期货基差"], "指数+固定贴水")
+    port["fut"] = f.where(has_fut, port["index"] + pb.where(has_proxy, config.MAIN_DISCOUNT / 12))
     port["basis_cost"] = port["fut"] - port["index"]
     port["fut_cost"] = 2 * config.FUTURES_COST_PER_SIDE * cost_mult
     port["hedge"] = port["net"] - port["fut"] - port["fut_cost"]

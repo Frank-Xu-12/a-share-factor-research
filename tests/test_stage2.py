@@ -234,6 +234,23 @@ def test_futures_legs():
     print("test_futures_legs 通过")
 
 
+def test_hedge_sources():
+    """期货 → 代理基差 → 固定贴水 三种对冲口径按月份正确切换。"""
+    dates = pd.to_datetime(["2021-01-29", "2021-02-26", "2021-03-31"])
+    panel = pd.DataFrame({"date": dates, "code": "A", "ret_vwap": [0.02, 0.03, 0.01],
+                          "delisted": False})
+    members = pd.Series(True, index=panel.index)
+    idx = pd.DataFrame({"idx_vwap": [0.01, 0.01, 0.01], "idx_close": np.nan}, index=dates)
+    fut = pd.DataFrame({"fut_vwap": [np.nan, np.nan, 0.005], "fut_close": np.nan}, index=dates)
+    proxy = pd.DataFrame({"basis_vwap": [np.nan, 0.004, 0.009], "basis_close": np.nan}, index=dates)
+    with patched(MAIN_DISCOUNT=0.06, FUTURES_COST_PER_SIDE=0.0):
+        p = stage2.strategy_returns(panel, members, "ret_vwap", idx, fut, 1.0, proxy)
+    assert list(p["hedge_src"]) == ["指数+固定贴水", "指数+代理期货基差", "期货"]
+    assert np.allclose(p["fut"], [0.01 + 0.005, 0.01 + 0.004, 0.005])
+    assert np.allclose(p["hedge"], p["net"] - p["fut"])
+    print("test_hedge_sources 通过")
+
+
 # ---------------------------------------------------------------------------
 # 端到端：模拟数据跑 run_stage2 两步
 # ---------------------------------------------------------------------------
@@ -367,5 +384,6 @@ if __name__ == "__main__":
     test_index_returns()
     test_rank_members()
     test_futures_legs()
+    test_hedge_sources()
     test_end_to_end()
     print("全部通过")

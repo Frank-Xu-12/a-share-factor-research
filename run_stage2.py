@@ -155,11 +155,11 @@ def selection_from(ic_tab: pd.DataFrame) -> list[str]:
 # 策略与实验
 # ---------------------------------------------------------------------------
 def run_strategy(sample, selected, rets, ret_col=None, top_n=None, cost_mult=1.0):
-    """rets = (指数持有期收益, 期货持有期收益)。"""
+    """rets = (指数持有期收益, 期货持有期收益, 代理品种基差成本或 None)。"""
     ret_col = ret_col or config.MAIN_RET
     score = stage2.composite(sample, selected)
     members = stage2.select_top(sample, score, top_n or config.TOP_N)
-    return stage2.strategy_returns(sample, members, ret_col, rets[0], rets[1], cost_mult)
+    return stage2.strategy_returns(sample, members, ret_col, rets[0], rets[1], cost_mult, rets[2])
 
 
 def split_periods(port: pd.DataFrame) -> dict:
@@ -246,8 +246,16 @@ def main(argv=None) -> int:
     idx_ret = stage2.index_period_returns(idx, month_ends)
     fut_ret = stage2.futures_period_returns(stage2.load_futures(args.raw_dir, bm["future"]),
                                             pd.DatetimeIndex(idx["date"]), month_ends)
+    proxy = None
+    if "proxy" in bm:
+        pidx = stage2.load_index(args.raw_dir, bm["proxy"]["index"])
+        pidx_ret = stage2.index_period_returns(pidx, month_ends)
+        pfut = stage2.futures_period_returns(stage2.load_futures(args.raw_dir, bm["proxy"]["future"]),
+                                             pd.DatetimeIndex(pidx["date"]), month_ends)
+        proxy = stage2.proxy_basis(pidx_ret, pfut)
+        fut_ret = fut_ret.join(proxy)
     fut_ret.to_csv(out / "futures_legs.csv", encoding="utf-8-sig")
-    rets = (idx_ret, fut_ret)
+    rets = (idx_ret, fut_ret, proxy)
 
     print("计算因子 ...")
     fac = fs2.compute_all(d, month_ends)
@@ -349,10 +357,13 @@ def main(argv=None) -> int:
     port.to_csv(out / f"monthly_{args.phase}.csv", encoding="utf-8-sig")
     ident = np.allclose(port["hedge"], port["net"] - port["fut"] - port["fut_cost"], equal_nan=True)
     checks.append(("对冲收益 = 组合净 − 期货收益 − 期货成本", bool(ident), ""))
-    fm = port["hedge_src"] == "期货"
-    basis_text = (f"期货对冲 {int(fm.sum())} 个月，期货相对指数的年化额外成本（贴水收敛）"
-                  f"{port.loc[fm, 'basis_cost'].mean() * 12:.2%}；之前 {int((~fm).sum())} 个月"
-                  f"用指数 + 年化 {config.MAIN_DISCOUNT:.0%} 贴水代替。")
+    src = port["hedge_src"].value_counts()
+    basis_text = "；".join(
+        f"{k} {n} 个月（年化基差成本 {port.loc[port['hedge_src'] == k, 'basis_cost'].mean() * 12:.2%}）"
+        for k, n in src.items()) + "。"
+    if "proxy" in bm:
+        basis_text += (f"{bm['future']} 上市前用同期 {bm['proxy']['future']} 合约收益 − "
+                       f"{bm['proxy']['index']} 收益作为基差成本。")
     checks.append(("平均持股数接近 TOP_N", bool(port["n"].mean() > 0.9 * config.TOP_N),
                    f"平均 {port['n'].mean():.1f}（买不进的不买）"))
     plot_strategy(port, out / f"nav_{args.phase}.png", bm["name"].replace("中证", "CSI "))
