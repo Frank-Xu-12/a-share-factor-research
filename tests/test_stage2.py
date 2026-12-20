@@ -234,6 +234,27 @@ def test_futures_legs():
     print("test_futures_legs 通过")
 
 
+def test_stock_betas():
+    with patched(BETA_WINDOW=30, BETA_MIN_OBS=20):
+        rng = np.random.default_rng(9)
+        days = pd.bdate_range("2021-01-01", periods=40)
+        m = rng.normal(0, 0.01, 40)
+        idx = pd.DataFrame({"date": days, "close": 100 * np.cumprod(1 + m)})
+        mret = idx["close"].pct_change().to_numpy()
+        x = 1.5 * mret + rng.normal(0, 0.002, 40)
+        trad = np.ones(40, bool)
+        trad[35] = False                         # 停牌日不参与
+        d = pd.DataFrame({"date": days, "code": "A", "ret": np.where(trad, x, 0.0), "tradable": trad})
+        b = stage2.stock_betas(d, idx, [days[-1]]).set_index("code")["beta"]
+        sel = np.zeros(40, bool)
+        sel[10:40] = True                        # 最后 30 天
+        sel &= trad & ~np.isnan(mret)
+        xx, mm = x[sel], mret[sel]
+        exp = np.sum((xx - xx.mean()) * (mm - mm.mean())) / np.sum((mm - mm.mean()) ** 2)
+        assert close(b["A"], exp, 1e-9)
+    print("test_stock_betas 通过")
+
+
 def test_hedge_sources():
     """期货 → 代理基差 → 固定贴水 三种对冲口径按月份正确切换。"""
     dates = pd.to_datetime(["2021-01-29", "2021-02-26", "2021-03-31"])
@@ -247,7 +268,14 @@ def test_hedge_sources():
         p = stage2.strategy_returns(panel, members, "ret_vwap", idx, fut, 1.0, proxy)
     assert list(p["hedge_src"]) == ["指数+固定贴水", "指数+代理期货基差", "期货"]
     assert np.allclose(p["fut"], [0.01 + 0.005, 0.01 + 0.004, 0.005])
-    assert np.allclose(p["hedge"], p["net"] - p["fut"])
+    assert np.allclose(p["hedge"], p["net"] - p["fut"])       # panel 没有 beta 列 → 比例 1
+    # 有 beta：对冲比例 = 持仓 beta 平均
+    panel["beta"] = [0.5, 0.8, np.nan]
+    with patched(MAIN_DISCOUNT=0.06, FUTURES_COST_PER_SIDE=0.0):
+        p = stage2.strategy_returns(panel, members, "ret_vwap", idx, fut, 1.0, proxy)
+    assert np.allclose(p["hedge_ratio"], [0.5, 0.8, 1.0])
+    assert np.allclose(p["hedge"], p["net"] - p["hedge_ratio"] * p["fut"])
+    assert np.allclose(p["hedge_1to1"], p["net"] - p["fut"])
     print("test_hedge_sources 通过")
 
 
@@ -384,6 +412,7 @@ if __name__ == "__main__":
     test_index_returns()
     test_rank_members()
     test_futures_legs()
+    test_stock_betas()
     test_hedge_sources()
     test_end_to_end()
     print("全部通过")
