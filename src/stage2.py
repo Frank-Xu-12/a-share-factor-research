@@ -233,6 +233,33 @@ def select_top(panel: pd.DataFrame, score: pd.Series, n: int) -> pd.Series:
 # ---------------------------------------------------------------------------
 # 4. 组合、对冲、绩效
 # ---------------------------------------------------------------------------
+def stock_betas(d: pd.DataFrame, idx: pd.DataFrame, month_ends) -> pd.DataFrame:
+    """每个月末 t、每只股票：过去 BETA_WINDOW 个交易日日收益对指数日收益的 beta。
+
+    只用有成交的日子（停牌日收益记 0，会把 beta 压低），有效天数不足 BETA_MIN_OBS 记缺失。
+    窗口以 t 为最后一天，只用 t 及以前的数据。
+    beta = Σ(x−x̄)(m−m̄) / Σ(m−m̄)²，x 是个股收益，m 是同一天的指数收益（只取个股有成交的日子）。
+    """
+    import factors
+    W, k = config.BETA_WINDOW, config.BETA_MIN_OBS
+    x = factors.to_wide(d, d["ret"].where(d["tradable"]))
+    m = idx.set_index("date")["close"].pct_change().reindex(x.index)
+    valid = x.notna() & m.notna().to_numpy()[:, None]
+    xv = x.where(valid)
+    mv = pd.DataFrame(np.where(valid, m.to_numpy()[:, None], np.nan), index=x.index, columns=x.columns)
+    roll = lambda z: z.rolling(W, min_periods=1).sum()  # noqa: E731
+    n = valid.astype("float64").rolling(W, min_periods=1).sum()
+    sx, sm = roll(xv), roll(mv)
+    sxm, smm = roll(xv * mv), roll(mv * mv)
+    beta = (sxm - sx * sm / n) / (smm - sm * sm / n)
+    beta = beta.where(n >= k)
+    me = pd.DatetimeIndex(pd.to_datetime(month_ends))
+    out = beta.loc[me].stack().rename("beta").reset_index()
+    out.columns = ["date", "code", "beta"]
+    out["code"] = out["code"].astype("str")
+    return out
+
+
 def proxy_basis(idx_ret: pd.DataFrame, fut_ret: pd.DataFrame) -> pd.DataFrame:
     """代理品种每月的基差成本 = 期货收益 − 指数收益（两种口径）。"""
     return pd.DataFrame({"basis_vwap": fut_ret["fut_vwap"] - idx_ret["idx_vwap"],
@@ -244,7 +271,8 @@ def strategy_returns(panel: pd.DataFrame, members: pd.Series, ret_col: str,
                      cost_mult: float = 1.0, proxy: pd.DataFrame | None = None) -> pd.DataFrame:
     """每月：组合毛/净收益、换手、成本、持股数、指数收益、超额、对冲收益。
 
-    hedge     主结果：组合净收益 − 实际期货合约收益 − 期货开平仓成本。
+    hedge     主结果：组合净收益 − h ×（实际期货合约收益 + 期货开平仓成本），h = 持仓平均 beta。
+    hedge_1to1  同上但 h = 1。
               期货未上市的月份用 指数收益 + 代理品种同期基差成本（proxy_basis）代替，
               代理也没有时用 指数收益 + MAIN_DISCOUNT/12（hedge_src 标明每月用的是哪种）。
     hedge_d%  敏感性：组合净收益 − 指数收益 − d/12（固定年化贴水 d，不扣期货成本）。
@@ -267,7 +295,16 @@ def strategy_returns(panel: pd.DataFrame, members: pd.Series, ret_col: str,
     port["fut"] = f.where(has_fut, port["index"] + pb.where(has_proxy, config.MAIN_DISCOUNT / 12))
     port["basis_cost"] = port["fut"] - port["index"]
     port["fut_cost"] = 2 * config.FUTURES_COST_PER_SIDE * cost_mult
-    port["hedge"] = port["net"] - port["fut"] - port["fut_cost"]
+    # 对冲比例 h：持仓股票 beta 的等权平均（beta 缺失的股票不参与平均；整月都缺失则按 1）
+    if config.HEDGE_RATIO == "beta" and "beta" in panel.columns:
+        held = panel.loc[members.fillna(False).astype(bool), ["date", "beta"]]
+        h = held.groupby("date")["beta"].mean().reindex(port.index).fillna(1.0)
+    else:
+        h = pd.Series(float(config.HEDGE_RATIO) if config.HEDGE_RATIO != "beta" else 1.0,
+                      index=port.index)
+    port["hedge_ratio"] = h
+    port["hedge"] = port["net"] - h * (port["fut"] + port["fut_cost"])
+    port["hedge_1to1"] = port["net"] - port["fut"] - port["fut_cost"]
     port["hedge_cap80"] = config.STOCK_WEIGHT * port["hedge"]
     return port
 
@@ -282,7 +319,8 @@ def perf(r: pd.Series) -> dict:
 def strategy_table(port: pd.DataFrame, index_name: str = "指数") -> pd.DataFrame:
     rows = [("组合（净）", port["net"]), (index_name, port["index"]),
             ("指数增强超额", port["excess"]),
-            ("对冲（期货实际价格）", port["hedge"]),
+            ("对冲（期货，按 beta 定比例）", port["hedge"]),
+            ("对冲（期货，1:1）", port["hedge_1to1"]),
             (f"对冲（期货，{config.STOCK_WEIGHT:.0%} 仓位折算）", port["hedge_cap80"])]
     rows += [(f"对冲（指数 + 贴水 {d:.0%}）", port[f"hedge_{d:.0%}"]) for d in config.HEDGE_DISCOUNTS]
     out = pd.DataFrame([{"序列": name, **perf(r)} for name, r in rows])

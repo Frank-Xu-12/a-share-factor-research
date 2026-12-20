@@ -174,6 +174,7 @@ def compact(port: pd.DataFrame) -> dict:
     h, ex = stage2.perf(port["hedge"]), stage2.perf(port["excess"])
     return {"超额年化": ex["年化收益"], "超额夏普": ex["夏普"], "超额最大回撤": ex["最大回撤"],
             "对冲年化": h["年化收益"], "对冲夏普": h["夏普"], "对冲最大回撤": h["最大回撤"],
+            "1:1对冲年化": stage2.perf(port["hedge_1to1"])["年化收益"],
             "月均单边换手": float(port["sell"].iloc[1:].mean()), "月数": len(port)}
 
 
@@ -261,9 +262,11 @@ def main(argv=None) -> int:
     fac = fs2.compute_all(d, month_ends)
     fac_lead = fs2.compute_all(d, month_ends, lead=1)
     spot_ok, spot_text = spot_check(d, fac)
+    betas = stage2.stock_betas(d, idx, month_ends)
 
     def build(fac_, mem):
         p = stage2.add_membership(evaluate.build_panel(pool, fwd, fac_), mem)
+        p = p.merge(betas, on=["date", "code"], how="left", validate="one_to_one")
         p = p[p["in_universe"]].reset_index(drop=True)
         if args.phase == "is":
             p = p[p["date"] <= is_end].reset_index(drop=True)
@@ -331,7 +334,8 @@ def main(argv=None) -> int:
         sel = {"bench": args.bench, "is_end": config.IS_END, "rule": f"市值中性后、乘方向的 RankIC NW t >= "
                f"{config.SELECT_MIN_NW_T}", "selected": selected,
                "direction": config.STAGE2_DIRECTION, "top_n": config.TOP_N,
-               "min_factors": config.COMPOSITE_MIN_FACTORS}
+               "min_factors": config.COMPOSITE_MIN_FACTORS,
+               "hedge_ratio": config.HEDGE_RATIO}
         sel_path.write_text(json.dumps(sel, ensure_ascii=False, indent=2), encoding="utf-8")
     else:
         if not sel_path.exists():
@@ -355,8 +359,17 @@ def main(argv=None) -> int:
     print("组合与对冲 ...")
     port = run_strategy(sample, selected, rets)
     port.to_csv(out / f"monthly_{args.phase}.csv", encoding="utf-8-sig")
-    ident = np.allclose(port["hedge"], port["net"] - port["fut"] - port["fut_cost"], equal_nan=True)
-    checks.append(("对冲收益 = 组合净 − 期货收益 − 期货成本", bool(ident), ""))
+    ident = np.allclose(port["hedge"], port["net"] - port["hedge_ratio"] * (port["fut"] + port["fut_cost"]),
+                        equal_nan=True)
+    checks.append(("对冲收益 = 组合净 − 对冲比例 ×（期货收益 + 期货成本）", bool(ident), ""))
+
+    def beta_of(r):
+        x = pd.concat([r, port["index"]], axis=1).dropna()
+        return float(np.polyfit(x.iloc[:, 1], x.iloc[:, 0], 1)[0])
+    beta_text = (f"对冲比例（持仓平均 beta）月均 {port['hedge_ratio'].mean():.2f}"
+                 f"（最低 {port['hedge_ratio'].min():.2f}，最高 {port['hedge_ratio'].max():.2f}）；"
+                 f"事后回归 beta：组合净 {beta_of(port['net']):.2f}，按 beta 对冲后 "
+                 f"{beta_of(port['hedge']):.2f}，1:1 对冲后 {beta_of(port['hedge_1to1']):.2f}。")
     src = port["hedge_src"].value_counts()
     basis_text = "；".join(
         f"{k} {n} 个月（年化基差成本 {port.loc[port['hedge_src'] == k, 'basis_cost'].mean() * 12:.2%}）"
@@ -376,7 +389,8 @@ def main(argv=None) -> int:
         "组合(净)": backtest.yearly_returns(port["net"]),
         bm["name"]: backtest.yearly_returns(port["index"]),
         "超额": backtest.yearly_returns(port["excess"]),
-        "对冲(期货)": backtest.yearly_returns(port["hedge"])})
+        "对冲(期货,beta)": backtest.yearly_returns(port["hedge"]),
+        "对冲(期货,1:1)": backtest.yearly_returns(port["hedge_1to1"])})
     yearly.index.name = "年份"
     yearly.to_csv(out / f"yearly_{args.phase}.csv", encoding="utf-8-sig")
 
@@ -422,6 +436,8 @@ def main(argv=None) -> int:
         f"- 对冲（主结果）：t 次日开空、t1 次日平仓，持有最后交易日不早于平仓日的最近 {bm['future']} 合约，"
         f"价格用中金所当天 (开+高+低+收)/4，每次开平仓成本 {config.FUTURES_COST_PER_SIDE:.2%}。"
         f"{basis_text}",
+        f"- 对冲比例：每月按持仓股票过去 {config.BETA_WINDOW} 个交易日对指数的 beta 等权平均定空单比例"
+        f"（看到样本内 1:1 对冲结果后加入，原因见讲解文档）。{beta_text}",
         f"- 敏感性：指数收益 + 固定年化贴水 {', '.join(f'{x:.0%}' for x in config.HEDGE_DISCOUNTS)}；"
         f"另给 {config.STOCK_WEIGHT:.0%} 股票仓位（其余作期货保证金，按收益 0）折算。",
         "- 指数收益：均价口径用次日 (开+高+低+收)/4；收盘口径用月末收盘。\n",
@@ -448,6 +464,7 @@ def main(argv=None) -> int:
         print(f"[{'通过' if ok else '失败'}] {a}：{c}")
     print(f"EP 时点检查：{pit_text}")
     print(basis_text)
+    print(beta_text)
     for k, tab in perf_tabs.items():
         print(f"\n{k}\n{md_table(fmt(tab))}")
     print(f"\n报告：{out / name}（用时 {time.time() - t0:.0f} 秒）")
