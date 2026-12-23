@@ -1,0 +1,61 @@
+{
+  "bench": "zz1000",
+  "selected": [
+    "turn20",
+    "rev20",
+    "abturn",
+    "vol20",
+    "illiq",
+    "ep",
+    "bp",
+    "dep",
+    "droe",
+    "dgpm"
+  ],
+  "groups": {
+    "流动性": [
+      "turn20",
+      "abturn",
+      "illiq"
+    ],
+    "波动": [
+      "vol20"
+    ],
+    "反转": [
+      "rev20"
+    ],
+    "价值": [
+      "ep",
+      "bp"
+    ],
+    "盈利变化": [
+      "dep",
+      "sue"
+    ],
+    "质量": [
+      "roe",
+      "droe",
+      "dgpm"
+    ]
+  },
+  "direction": {
+    "turn20": -1,
+    "rev20": 1,
+    "abturn": -1,
+    "vol20": -1,
+    "illiq": 1,
+    "ep": 1,
+    "bp": 1,
+    "dep": 1,
+    "droe": 1,
+    "dgpm": 1
+  },
+  "top_n": 100,
+  "hedge": "H3",
+  "hedge_spec": {
+    "variety": "main",
+    "quarter": false,
+    "cut": 0.1,
+    "name": "贴水超过 10% 时空单减半"
+  }
+}
