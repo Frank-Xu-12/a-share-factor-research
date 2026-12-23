@@ -1,0 +1,195 @@
+"""第五轮数据：国债指数、黄金 ETF、一年期国债利率、商品期货逐合约日线、IH 期货与上证50 指数。
+
+运行（仓库根目录，需要 akshare）：
+    python src/download_multi_asset.py
+断点续传：文件存在就跳过，中途断了重新运行即可。全部截到 config.END_DATE（2025-12-31），
+不下载 2026 年的数据。
+
+产出（data/raw/multi，不上传 GitHub）：
+    bond.parquet         date、total（财富指数）、clean（净价指数）、source
+    gold.parquet         华安黄金 ETF 518880：date、close
+    rf.parquet           一年期国债收益率：date、y1（小数，0.02 = 2%）
+    commodity/M2105.parquet ...   每个合约：date、symbol、close、volume、oi
+    cffex_ih/201601.parquet ...   IH 每月一个文件
+    ih.parquet           IH 全部合约（列与 data/raw/futures.parquet 相同）
+    check.txt            行数、起止日期、异常跳变（检查数据是否完整，不算策略收益）
+以及 data/raw/index/sh.000016.parquet（上证50 指数日线）。
+"""
+
+import sys
+import time
+from pathlib import Path
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config  # noqa: E402
+import download_akshare as dl  # noqa: E402
+
+OUT = config.RAW_DIR / "multi"
+START, END = config.DOWNLOAD_START_DATE, config.END_DATE
+
+
+def clip(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.assign(date=pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d"))
+    return df[(df["date"] >= START) & (df["date"] <= END)].sort_values("date", ignore_index=True)
+
+
+def get_bond() -> pd.DataFrame:
+    """优先用 7-10 年期国债指数；历史不够早时改用新综合指数的 7-10 年分段。"""
+    import akshare as ak
+
+    def pull(source):
+        if source == "中债-7-10年期国债指数":
+            f = lambda k: ak.bond_treasury_index_cbond(indicator=k, period="7-10Y")  # noqa: E731
+        else:
+            f = lambda k: ak.bond_new_composite_index_cbond(indicator=k, period="7-10年")  # noqa: E731
+        a = dl.retry(f, "财富").rename(columns={"value": "total"})
+        b = dl.retry(f, "净价").rename(columns={"value": "clean"})
+        return clip(a.merge(b, on="date")).assign(source=source)
+
+    try:
+        df = pull("中债-7-10年期国债指数")
+        if len(df) and df["date"].min() <= "2015-12-10":
+            return df
+        print("  7-10 年期国债指数的历史不够早，改用新综合指数")
+    except Exception as e:
+        print(f"  7-10 年期国债指数失败（{e}），改用新综合指数")
+    return pull("中债-新综合指数7-10年")
+
+
+def get_gold() -> pd.DataFrame:
+    import akshare as ak
+    return clip(dl.retry(ak.fund_etf_hist_sina, symbol="sh518880")[["date", "close"]])
+
+
+def get_rf() -> pd.DataFrame:
+    import akshare as ak
+    parts = []
+    for y in range(int(START[:4]), int(END[:4]) + 1):
+        for a, b in (("0101", "0630"), ("0701", "1231")):
+            df = dl.retry(ak.bond_china_yield, start_date=f"{y}{a}", end_date=f"{y}{b}")
+            parts.append(df.loc[df["曲线名称"] == "中债国债收益率曲线", ["日期", "1年"]])
+            time.sleep(1)
+    df = pd.concat(parts).rename(columns={"日期": "date", "1年": "y1"})
+    df["y1"] = pd.to_numeric(df["y1"], errors="coerce") / 100
+    return clip(df.dropna()).drop_duplicates("date", ignore_index=True)
+
+
+def contracts() -> list[str]:
+    """2015-12 至 2025-12 期间可能成为主力的合约：交割月从 2016-01 到 2026 年底。"""
+    return [f"{v}{y % 100:02d}{m:02d}" for v, months in config.S5_COMMODITIES.items()
+            for y in range(2016, 2027) for m in months]
+
+
+def get_contract(symbol: str) -> pd.DataFrame:
+    import akshare as ak
+    df = ak.futures_zh_daily_sina(symbol=symbol).rename(columns={"hold": "oi"})
+    return clip(df)[["date", "close", "volume", "oi"]].assign(symbol=symbol)
+
+
+def download_commodities() -> None:
+    failed = []
+    for s in contracts():
+        path = OUT / "commodity" / f"{s}.parquet"
+        if path.exists():
+            continue
+        try:
+            df = dl.retry(get_contract, s, tries=2)
+            if df.empty:
+                raise RuntimeError("没有数据")
+            dl.save(df, path)
+        except Exception as e:
+            print(f"  {s} 失败：{e}")
+            failed.append(s)
+            # 一开始就连续失败，说明这个来源拿不到已到期合约，不必逐个试完
+            if len(failed) >= 6 and not list((OUT / "commodity").glob("*.parquet")):
+                raise SystemExit("前 6 个合约全部失败，新浪可能不提供已到期合约，先停下")
+        time.sleep(1)
+    # 2026 年下半年的合约到 2025 年底可能还没上市，缺了不影响；其他缺失必须补齐
+    must = [s for s in failed if int(s[-4:]) <= 2605]
+    if must:
+        raise SystemExit(f"这些合约没有下载成功：{must}，重新运行即可补齐")
+
+
+def download_ih() -> None:
+    failed = []
+    for p in pd.period_range(START[:7], END[:7], freq="M"):
+        ym = p.strftime("%Y%m")
+        path = OUT / "cffex_ih" / f"{ym}.parquet"
+        if path.exists():
+            continue
+        try:
+            dl.save(dl.retry(dl.download_month, ym, varieties=("IH",)), path)
+        except Exception as e:
+            print(f"  放弃 {ym}：{e}")
+            failed.append(ym)
+        time.sleep(0.5)
+    if failed:
+        raise SystemExit(f"IH 这些月份没下载成功：{failed}，重新运行即可补齐")
+    files = sorted((OUT / "cffex_ih").glob("*.parquet"))
+    dl.save(pd.concat([pd.read_parquet(f) for f in files], ignore_index=True), OUT / "ih.parquet")
+
+
+def get_sz50() -> pd.DataFrame:
+    for f in (dl.index_from_em, dl.index_from_sina):
+        try:
+            return dl.clip_dates(dl.retry(f, "sh000016"))
+        except Exception as e:
+            print(f"  上证50 指数失败：{e}")
+    raise SystemExit("上证50 指数两个来源都失败")
+
+
+def check() -> list[str]:
+    """完整性检查：和中证1000 指数的交易日比对，列出缺失天数和异常跳变。"""
+    cal = pd.read_parquet(config.RAW_DIR / "index" / "sh.000852.parquet")["date"].astype("str")
+    lines = []
+    files = {"国债": (OUT / "bond.parquet", ["total", "clean"], 0.02),
+             "黄金ETF": (OUT / "gold.parquet", ["close"], 0.08),
+             "上证50": (config.RAW_DIR / "index" / "sh.000016.parquet", ["close"], 0.11)}
+    for name, (path, cols, jump) in files.items():
+        df = pd.read_parquet(path)
+        miss = sorted(set(cal) - set(df["date"]))
+        big = {c: int((df[c].pct_change().abs() > jump).sum()) for c in cols}
+        src = f"，来源 {df['source'].iloc[0]}" if "source" in df else ""
+        lines.append(f"{name}：{len(df)} 行，{df['date'].min()} 至 {df['date'].max()}{src}；"
+                     f"缺 {len(miss)} 个交易日 {miss[:3]}；单日变动超过 {jump:.0%} 的天数 {big}")
+    rf = pd.read_parquet(OUT / "rf.parquet")
+    lines.append(f"一年期国债利率：{len(rf)} 行，{rf['date'].min()} 至 {rf['date'].max()}，"
+                 f"范围 {rf['y1'].min():.2%} 至 {rf['y1'].max():.2%}")
+    com = pd.concat([pd.read_parquet(f) for f in (OUT / "commodity").glob("*.parquet")])
+    com["v"] = com["symbol"].str[:-4]
+    for v, g in com.groupby("v"):
+        days = set(g.loc[g["oi"] > 0, "date"])
+        lines.append(f"{v}：{g['symbol'].nunique()} 个合约，{len(g)} 行，{g['date'].min()} 至 "
+                     f"{g['date'].max()}；没有任何合约有持仓的交易日 {len(set(cal) - days)} 个")
+    ih = pd.read_parquet(OUT / "ih.parquet")
+    lines.append(f"IH：{ih['symbol'].nunique()} 个合约，{ih['date'].nunique()} 个交易日，"
+                 f"{ih['date'].min()} 至 {ih['date'].max()}；缺 {len(set(cal) - set(ih['date']))} 天")
+    return lines
+
+
+def main() -> None:
+    for name, path, f in (("国债指数", OUT / "bond.parquet", get_bond),
+                          ("黄金 ETF", OUT / "gold.parquet", get_gold),
+                          ("一年期国债利率", OUT / "rf.parquet", get_rf),
+                          ("上证50 指数", config.RAW_DIR / "index" / "sh.000016.parquet", get_sz50)):
+        if not path.exists():
+            print(f"下载{name} ...", flush=True)
+            df = f()
+            if df.empty:
+                raise SystemExit(f"{name}没有数据")
+            dl.save(df, path)
+    print("下载 IH 期货 ...", flush=True)
+    download_ih()
+    print(f"下载商品期货 {len(contracts())} 个合约 ...", flush=True)
+    download_commodities()
+    lines = check()
+    (OUT / "check.txt").write_text("\n".join(lines), encoding="utf-8")
+    print("\n".join(lines))
+    print("全部完成")
+
+
+if __name__ == "__main__":
+    main()

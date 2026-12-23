@@ -110,7 +110,7 @@ def download_indexes(lines: list[str]) -> None:
 # ---------------------------------------------------------------------------
 # 2. 中金所期货
 # ---------------------------------------------------------------------------
-def parse_cffex_csv(raw: bytes, date: str) -> pd.DataFrame:
+def parse_cffex_csv(raw: bytes, date: str, varieties=VARIETIES) -> pd.DataFrame:
     text = raw.decode("gbk", errors="replace")
     df = pd.read_csv(io.StringIO(text))
     df.columns = [str(c).strip() for c in df.columns]
@@ -120,14 +120,14 @@ def parse_cffex_csv(raw: bytes, date: str) -> pd.DataFrame:
     df = df[list(CFFEX_COLS)].rename(columns=CFFEX_COLS)
     df["symbol"] = df["symbol"].astype(str).str.strip()
     df["variety"] = df["symbol"].str.extract(r"^([A-Z]+)")[0]
-    df = df[df["variety"].isin(VARIETIES) & df["symbol"].str.fullmatch(r"[A-Z]+\d{4}")]
+    df = df[df["variety"].isin(varieties) & df["symbol"].str.fullmatch(r"[A-Z]+\d{4}")]
     for c in ("open", "high", "low", "close", "settle", "volume", "oi"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df.insert(0, "date", f"{date[:4]}-{date[4:6]}-{date[6:]}")
     return df
 
 
-def download_month(ym: str) -> pd.DataFrame:
+def download_month(ym: str, varieties=VARIETIES) -> pd.DataFrame:
     url = f"http://www.cffex.com.cn/sj/historysj/{ym}/zip/{ym}.zip"
     r = requests.get(url, headers=UA, timeout=60)
     r.raise_for_status()
@@ -137,7 +137,7 @@ def download_month(ym: str) -> pd.DataFrame:
             base = Path(name).name
             if not base.endswith("_1.csv"):
                 continue
-            parts.append(parse_cffex_csv(z.read(name), base[:8]))
+            parts.append(parse_cffex_csv(z.read(name), base[:8], varieties))
     if not parts:
         raise RuntimeError(f"{ym} 的压缩包里没有日数据文件")
     return pd.concat(parts, ignore_index=True)
