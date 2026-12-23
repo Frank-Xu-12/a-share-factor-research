@@ -190,7 +190,7 @@ def main(argv=None) -> int:
     cover = sample.groupby("date")[fs3.NEW_FACTORS].count().div(sample.groupby("date").size(), axis=0)
     checks = [("抽样复算财务因子", *spot),
               ("没有用到留出区间", bool(sample["date"].max() <= LAST_DEV_SIGNAL),
-               f"最后信号月 {sample['date'].max():%Y-%m}"),
+               f"最后信号月 {sample['date'].max():%Y-%m}（最后一个月没有下月收益，不计入绩效）"),
               ("每种对冲做法每月都有期货收益", not any(n_nan.values()), f"缺失月数 {n_nan}"),
               ("样本无重复 (date, code)", not sample.duplicated(["date", "code"]).any(), "")]
     version, now = git_version(), pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
