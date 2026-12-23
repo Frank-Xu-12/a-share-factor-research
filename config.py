@@ -62,9 +62,10 @@ PRICE_LIMIT = {
     "star": 0.20,          # 科创板（2019-07-22 开市起即 20%）
     "chinext_old": 0.10,   # 创业板，2020-08-24 之前
     "chinext_new": 0.20,   # 创业板，2020-08-24 及之后
-    "st": 0.05,            # ST / *ST（主板）
+    "st": 0.05,            # ST / *ST（主板），2026-07-06 之前；之后和主板一样为 10%
 }
 CHINEXT_REFORM_DATE = "2020-08-24"
+MAIN_ST_REFORM_DATE = "2026-07-06"
 
 # 是否剔除科创板 CDR（sh.689 开头的存托凭证，不是普通 A 股，股本口径不同）
 EXCLUDE_CDR = True
