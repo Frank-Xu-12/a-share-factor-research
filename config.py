@@ -205,6 +205,42 @@ STOCK_WEIGHT = 0.8
 IS_END = "2023-11-30"
 
 # ---------------------------------------------------------------------------
+# 5d. 第三轮：盈利与质量因子、对冲做法（规则见 docs/stage3_preregistration.md，不看结果改参数）
+# ---------------------------------------------------------------------------
+STAGE3_NEW_DIRECTION = {
+    "dep": 1,       # 单季净利润同比变化额 / 总市值
+    "sue": 1,       # 单季净利润同比变化额 / 它过去 8 个季度的标准差
+    "roe": 1,       # 最近四个季度净利润 / 账面净资产
+    "droe": 1,      # roeAvg 同比变化
+    "dgpm": 1,      # 毛利率同比变化
+}
+STAGE3_DIRECTION = {**STAGE2_DIRECTION, **STAGE3_NEW_DIRECTION}
+# 合成时先组内等权、再组间等权，避免高度相关的换手、波动类因子占大半权重
+STAGE3_GROUPS = {
+    "流动性": ("turn20", "abturn", "illiq"),
+    "波动": ("vol20",),
+    "反转": ("rev20",),
+    "价值": ("ep", "bp"),
+    "盈利变化": ("dep", "sue"),
+    "质量": ("roe", "droe", "dgpm"),
+}
+STAGE3_EITHER = ("dep", "sue")     # 同一想法的两种写法，都过线只留 t 值大的一个
+STAGE3_MIN_NW_T = 3.0
+SUE_WINDOW = 8                     # 季度数（含当季）
+SUE_MIN_OBS = 4
+REPORT_MAX_AGE_DAYS = 270          # 最新一期财报的报告期距信号日超过这么多天，视为没有可用财报
+# 对冲做法：variety 用哪个期货；quarter 只用季月合约；cut 信号日年化贴水超过它时空单减半
+STAGE3_HEDGES = {
+    "H0": {"variety": "main", "quarter": False, "cut": None, "name": "最近合约（对照）"},
+    "H1": {"variety": "main", "quarter": True, "cut": None, "name": "季月合约"},
+    "H2": {"variety": "IC", "quarter": False, "cut": None, "name": "全程用 IC 对冲"},
+    "H3": {"variety": "main", "quarter": False, "cut": 0.10, "name": "贴水超过 10% 时空单减半"},
+    "H4": {"variety": "main", "quarter": False, "cut": 0.15, "name": "贴水超过 15% 时空单减半"},
+}
+HEDGE_CUT_MULT = 0.5
+HEDGE_MIN_SHARPE_GAIN = 0.2        # 夏普至少比 H0 高这么多、且回撤不更深，才替换 H0
+
+# ---------------------------------------------------------------------------
 # 6. 数据路径
 # ---------------------------------------------------------------------------
 # 以本文件所在目录为项目根目录，换电脑、换工作目录都不会找错路径

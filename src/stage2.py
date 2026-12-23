@@ -84,7 +84,8 @@ def load_futures(raw_dir: Path, variety: str) -> pd.DataFrame:
     return f[["date", "symbol", "open", "high", "low", "close"]].sort_values(["symbol", "date"])
 
 
-def futures_period_returns(fut: pd.DataFrame, cal: pd.DatetimeIndex, month_ends) -> pd.DataFrame:
+def futures_period_returns(fut: pd.DataFrame, cal: pd.DatetimeIndex, month_ends,
+                           quarter_only: bool = False) -> pd.DataFrame:
     """每个月末 t：期货空头在持有期内实际持有的合约和它的收益，两种口径与组合对齐。
 
     均价口径：t 次日 b 开仓、t1 次日 s 平仓，价格用当天 (开+高+低+收)/4；
@@ -93,7 +94,10 @@ def futures_period_returns(fut: pd.DataFrame, cal: pd.DatetimeIndex, month_ends)
     （通常是下月合约）。整个持有期只持有这一个合约，到期前不用移仓；下个月重新选，
     所以"换月"就是每月平旧开新，基差收敛（贴水）自然体现在价格变化里。
     期货还没上市的月份为缺失，由调用方用"指数 + 固定贴水"代替。
+    quarter_only=True（第三轮的 H1）：只在季月合约（3、6、9、12 月）里选，其余规则相同。
     """
+    if quarter_only:
+        fut = fut[fut["symbol"].astype("str").str[-2:].isin(("03", "06", "09", "12"))]
     cols = ["fut_vwap", "contract_vwap", "fut_close", "contract_close"]
     me = pd.DatetimeIndex(pd.to_datetime(sorted(month_ends)))
     if fut.empty:
