@@ -241,6 +241,32 @@ HEDGE_CUT_MULT = 0.5
 HEDGE_MIN_SHARPE_GAIN = 0.2        # 夏普至少比 H0 高这么多、且回撤不更深，才替换 H0
 
 # ---------------------------------------------------------------------------
+# 5e. 第四轮：机器学习选股（规则见 docs/stage4_preregistration.md，参数不根据结果修改）
+# ---------------------------------------------------------------------------
+ML_FIRST_TEST_YEAR = 2020          # 之前的月份只用来训练
+ML_VALID_MONTHS = 12               # 可用月份里最后 12 个月只给 LightGBM 决定何时停止训练
+ML_SEEDS = (0, 1, 2, 3, 4)         # 5 个随机种子的预测取平均
+ML_LABEL_WINSOR = 0.01
+# 照抄 Qlib 公开示例 workflow_config_lightgbm_Alpha158.yaml，不做搜索；
+# 轮数和提前停止照抄 Qlib LGBModel 的默认值
+ML_LGB_PARAMS = {
+    "objective": "mse", "colsample_bytree": 0.8879, "learning_rate": 0.2, "subsample": 0.8789,
+    "lambda_l1": 205.6999, "lambda_l2": 580.9768, "max_depth": 8, "num_leaves": 210,
+}
+ML_LGB_ROUNDS = 1000
+ML_LGB_EARLY_STOP = 50
+# 特征：第二阶段 7 个 + 第三轮 5 个财务因子 + 下面这些（定义见 src/factors_ml.py）
+ML_NEW_FEATURES = (
+    "rev5", "mom60", "mom250", "high250", "turn5r", "turncv20", "amtstd20", "max20", "skew20",
+    "vol60", "ivol60", "range20", "clv20", "onret20", "idret20", "vwapdev20", "pvcorr20",
+    "sp", "cfp", "beta",
+)
+ML_FEATURES = tuple(STAGE2_DIRECTION) + tuple(STAGE3_NEW_DIRECTION) + ML_NEW_FEATURES
+ML_MIN_SHARPE_GAIN = 0.2           # 超额夏普至少比等权合成高这么多
+ML_MIN_DIFF_T = 2.0                # 且每月超额之差的 Newey-West t 不低于这个值
+ML_HEDGES = ("H0", "H3")           # H0 主结果；H3 是第三轮按规则选出的做法，只作参考
+
+# ---------------------------------------------------------------------------
 # 6. 数据路径
 # ---------------------------------------------------------------------------
 # 以本文件所在目录为项目根目录，换电脑、换工作目录都不会找错路径
