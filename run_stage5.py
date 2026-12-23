@@ -74,7 +74,7 @@ def load_a(raw: Path, stage3_csv: Path):
     me = pd.DatetimeIndex(me[(me >= FIRST_SIGNAL) & (me <= LAST_DEV_SIGNAL)])
     periods = pd.DataFrame({"b": [ma.next_day(cal, t) for t in me[:-1]],
                             "s": [ma.next_day(cal, t) for t in me[1:]]}, index=me[:-1])
-    com = pd.concat([pd.read_parquet(f) for f in sorted((m / "commodity").glob("*.parquet"))])
+    com = pd.read_parquet(m / "commodity.parquet")
     com["v"] = com["symbol"].str[:-4]
     parts, held = {}, {}
     for v in config.S5_COMMODITIES:

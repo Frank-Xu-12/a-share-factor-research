@@ -168,10 +168,69 @@ def test_choose():
 def test_download_contracts():
     import download_multi_asset as dm
     c = dm.contracts()
-    assert "M2101" in c and "TA2509" in c and "CU2512" in c and "M2103" not in c and len(set(c)) == len(c)
+    assert "M2101" in c and "TA2509" in c and "CU1910" in c and len(set(c)) == len(c)
+    assert "M2103" not in c and "M1909" not in c
     x = dm.clip(pd.DataFrame({"date": ["2015-11-30", "2026-01-05", "2020-01-02"], "v": [1, 2, 3]}))
     assert x["v"].tolist() == [3]                                          # 不留 2026 年的数据
+    # 三家交易所的合约写法统一；其他品种、期权和小计行去掉
+    dce = pd.DataFrame({"variety": ["M", "M", "Y", "M"], "symbol": ["m1605", "m1609", "y1605", "m1605-C-2400"],
+                        "close": [2400.0, 2500.0, 1, 1], "volume": [1, 2, 3, 4], "open_interest": [5, 6, 7, 8]})
+    n = dm.normalize_exchange(dce, "M", "2016-01-04")
+    assert n["symbol"].tolist() == ["M1605", "M1609"] and n["oi"].tolist() == [5, 6]
+    czce = pd.DataFrame({"variety": "TA", "symbol": ["TA912", "TA001", "TA005"], "close": [1.0, 2.0, 3.0],
+                         "volume": 1, "open_interest": 1})
+    assert dm.normalize_exchange(czce, "TA", "2019-06-03")["symbol"].tolist() == ["TA1912", "TA2001", "TA2005"]
+    shfe = pd.DataFrame({"variety": ["CU"], "symbol": ["CU1602"], "close": [""], "volume": [0], "open_interest": [9]})
+    assert np.isnan(dm.normalize_exchange(shfe, "CU", "2016-01-04")["close"][0])       # 当天没成交
     print("test_download_contracts 通过")
+
+
+def test_download_flow():
+    """假的下载接口：交易所逐月、新浪逐合约、合并、断点续传都走一遍。"""
+    import types
+    import download_multi_asset as dm
+    cal = pd.bdate_range("2019-08-01", "2019-11-29")
+    px = {d.strftime("%Y-%m-%d"): 100.0 + i for i, d in enumerate(cal)}
+    calls = []
+
+    def exchange(v, fmt):
+        def f(date):
+            calls.append((v, date))
+            day = f"{date[:4]}-{date[4:6]}-{date[6:]}"
+            return pd.DataFrame({"variety": v, "symbol": [fmt], "close": [px[day]], "volume": [1],
+                                 "open_interest": [2]})
+        return f
+
+    def sina(symbol):
+        if int(symbol[-4:]) > 2605:
+            return pd.DataFrame(columns=["date", "close", "volume", "hold"])
+        return pd.DataFrame({"date": list(px), "close": list(px.values()), "volume": 1, "hold": 2})
+
+    fake = types.SimpleNamespace(futures_daily_dce=exchange("M", "m2001"), futures_daily_shfe=exchange("CU", "CU2001"),
+                                 futures_daily_czce=exchange("TA", "TA001"), futures_zh_daily_sina=sina)
+    with tempfile.TemporaryDirectory() as tmp:
+        old = (config.RAW_DIR, dm.OUT, dm.time.sleep, sys.modules.get("akshare"))
+        config.RAW_DIR, dm.OUT, dm.time.sleep = Path(tmp), Path(tmp) / "multi", lambda s: None
+        sys.modules["akshare"] = fake
+        try:
+            (Path(tmp) / "index").mkdir()
+            pd.DataFrame({"date": list(px)}).to_parquet(Path(tmp) / "index" / "sh.000852.parquet")
+            dm.download_commodities()
+            c = pd.read_parquet(dm.OUT / "commodity.parquet")
+            assert not c.duplicated(["date", "symbol"]).any()
+            assert c.loc[c["source"] == "交易所", "date"].max() == "2019-09-30"
+            assert c.loc[c["source"] == "新浪", "date"].min() == "2019-10-01"
+            m = c[c["symbol"] == "TA2001"].set_index("date")["close"]
+            assert m.to_dict() == px                       # 两段接起来，一天不多一天不少
+            n = len(calls)
+            dm.download_commodities()
+            assert len(calls) == n                         # 续传不重复请求
+        finally:
+            config.RAW_DIR, dm.OUT, dm.time.sleep = old[:3]
+            sys.modules.pop("akshare")
+            if old[3] is not None:
+                sys.modules["akshare"] = old[3]
+    print("test_download_flow 通过")
 
 
 def test_end_to_end():
@@ -182,7 +241,7 @@ def test_end_to_end():
     with tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / "raw"
         (raw / "index").mkdir(parents=True)
-        (raw / "multi" / "commodity").mkdir(parents=True)
+        (raw / "multi").mkdir(parents=True)
         ds = cal.strftime("%Y-%m-%d")
         lv = {}
         for code in ("sh.000300", "sh.000016", "sh.000905", "sh.000852"):
@@ -197,6 +256,7 @@ def test_end_to_end():
         pd.DataFrame({"date": ds, "close": 3 * np.cumprod(1 + rng.normal(0.0003, 0.008, n))}).to_parquet(
             raw / "multi" / "gold.parquet", index=False)
         pd.DataFrame({"date": ds, "y1": 0.02}).to_parquet(raw / "multi" / "rf.parquet", index=False)
+        com = []
         for v, months in config.S5_COMMODITIES.items():
             px = 3000 * np.cumprod(1 + rng.normal(0, 0.011, n))
             for y in range(2016, 2027):
@@ -206,9 +266,9 @@ def test_end_to_end():
                     if not k.any():
                         continue
                     left = (end - cal[k]).days.to_numpy()
-                    pd.DataFrame({"date": ds[k], "symbol": s, "close": px[k] * (1 + left / 3000),
-                                  "volume": 1.0, "oi": 1e4 / (1 + abs(left - 90))}).to_parquet(
-                        raw / "multi" / "commodity" / f"{s}.parquet", index=False)
+                    com.append(pd.DataFrame({"date": ds[k], "symbol": s, "close": px[k] * (1 + left / 3000),
+                                             "volume": 1.0, "oi": 1e4 / (1 + abs(left - 90))}))
+        pd.concat(com).to_parquet(raw / "multi" / "commodity.parquet", index=False)
         near = lambda d: 0.12 if d < 60 else 0.06  # noqa: E731
         parts = {v: fake_futures(v, cal[cal >= start], lv[config.S5_SPREAD_INDEX[v]], near, (start[:7], "2026-06"))
                  for v, start in (("IF", "2015-12-01"), ("IC", "2015-12-01"), ("IH", "2015-12-01"), ("IM", "2022-07-22"))}
@@ -244,5 +304,6 @@ if __name__ == "__main__":
     test_spread()
     test_choose()
     test_download_contracts()
+    test_download_flow()
     test_end_to_end()
     print("全部通过")

@@ -9,7 +9,9 @@
     bond.parquet         date、total（财富指数）、clean（净价指数）、source
     gold.parquet         华安黄金 ETF 518880：date、close
     rf.parquet           一年期国债收益率：date、y1（小数，0.02 = 2%）
-    commodity/M2105.parquet ...   每个合约：date、symbol、close、volume、oi
+    commodity_exchange/M_2016-01.parquet ...   2019-09-30 及以前，大商所、上期所、郑商所官网
+    commodity_sina/M2105.parquet ...           之后，新浪逐合约（新浪没有更早到期的合约）
+    commodity.parquet    两段合并：date、symbol、close、volume、oi、source
     cffex_ih/201601.parquet ...   IH 每月一个文件
     ih.parquet           IH 全部合约（列与 data/raw/futures.parquet 相同）
     check.txt            行数、起止日期、异常跳变（检查数据是否完整，不算策略收益）
@@ -78,9 +80,9 @@ def get_rf() -> pd.DataFrame:
 
 
 def contracts() -> list[str]:
-    """2015-12 至 2025-12 期间可能成为主力的合约：交割月从 2016-01 到 2026 年底。"""
-    return [f"{v}{y % 100:02d}{m:02d}" for v, months in config.S5_COMMODITIES.items()
-            for y in range(2016, 2027) for m in months]
+    """新浪部分：从 2019-10 交割的合约起（更早到期的合约新浪没有），到 2026 年底。"""
+    return [s for s in (f"{v}{y % 100:02d}{m:02d}" for v, months in config.S5_COMMODITIES.items()
+                        for y in range(2019, 2027) for m in months) if int(s[-4:]) >= 1910]
 
 
 def get_contract(symbol: str) -> pd.DataFrame:
@@ -89,10 +91,10 @@ def get_contract(symbol: str) -> pd.DataFrame:
     return clip(df)[["date", "close", "volume", "oi"]].assign(symbol=symbol)
 
 
-def download_commodities() -> None:
+def download_sina() -> None:
     failed = []
     for s in contracts():
-        path = OUT / "commodity" / f"{s}.parquet"
+        path = OUT / "commodity_sina" / f"{s}.parquet"
         if path.exists():
             continue
         try:
@@ -103,14 +105,93 @@ def download_commodities() -> None:
         except Exception as e:
             print(f"  {s} 失败：{e}")
             failed.append(s)
-            # 一开始就连续失败，说明这个来源拿不到已到期合约，不必逐个试完
-            if len(failed) >= 6 and not list((OUT / "commodity").glob("*.parquet")):
-                raise SystemExit("前 6 个合约全部失败，新浪可能不提供已到期合约，先停下")
         time.sleep(1)
     # 2026 年下半年的合约到 2025 年底可能还没上市，缺了不影响；其他缺失必须补齐
     must = [s for s in failed if int(s[-4:]) <= 2605]
     if must:
-        raise SystemExit(f"这些合约没有下载成功：{must}，重新运行即可补齐")
+        raise SystemExit(f"新浪这些合约没有下载成功：{must}，重新运行即可补齐")
+
+
+def normalize_exchange(df: pd.DataFrame, variety: str, day: str) -> pd.DataFrame:
+    """交易所某一天的全部行情 → 只留一个品种，合约代码统一成 M2105 这种写法。
+
+    大商所是小写（m1605）；郑商所只有三位数字（TA605），年份的十位按"不早于当天所在年份"补上。
+    """
+    d = df[df["variety"].astype(str).str.upper().str.strip() == variety]
+    sym = d["symbol"].astype(str).str.upper().str.strip()
+    d = d[sym.str.fullmatch(variety + r"\d{3,4}")]
+    sym = sym[d.index]
+    year = int(day[:4])
+
+    def full(s):
+        num = s[len(variety):]
+        if len(num) == 4:
+            return s
+        y = next(k for k in range(year, year + 10) if k % 10 == int(num[0]))
+        return f"{variety}{y % 100:02d}{num[1:]}"
+
+    out = pd.DataFrame({"date": day, "symbol": [full(s) for s in sym]})
+    for a, b in (("close", "close"), ("volume", "volume"), ("open_interest", "oi")):
+        out[b] = pd.to_numeric(d[a], errors="coerce").to_numpy()
+    return out
+
+
+def exchange_months() -> dict[str, list[str]]:
+    cal = pd.read_parquet(config.RAW_DIR / "index" / "sh.000852.parquet")["date"].astype("str")
+    cal = cal[(cal >= START) & (cal <= config.S5_EXCHANGE_END)]
+    return {m: g.tolist() for m, g in cal.groupby(cal.str[:7])}
+
+
+def download_exchange(variety: str) -> list[str]:
+    """2019-09-30 及以前：交易所官网逐日下载，每月存一个文件。返回失败的月份。"""
+    import akshare as ak
+    ex = config.S5_EXCHANGE[variety]
+    f = {"DCE": ak.futures_daily_dce, "SHFE": ak.futures_daily_shfe, "CZCE": ak.futures_daily_czce}[ex]
+
+    def one(day):
+        df = normalize_exchange(f(date=day.replace("-", "")), variety, day)
+        if df.empty or not (df["oi"] > 0).any():
+            raise RuntimeError(f"{day} 没有 {variety} 的数据")
+        return df
+
+    failed = []
+    for month, days in exchange_months().items():
+        path = OUT / "commodity_exchange" / f"{variety}_{month}.parquet"
+        if path.exists():
+            continue
+        try:
+            parts = []
+            for day in days:
+                parts.append(dl.retry(one, day))
+                time.sleep(0.5)
+            dl.save(pd.concat(parts, ignore_index=True), path)
+            print(f"  {ex} {variety} {month} 完成", flush=True)
+        except Exception as e:
+            print(f"  {ex} {variety} {month} 失败：{e}", flush=True)
+            failed.append(f"{variety} {month}")
+            if len(failed) >= 3:                      # 连着失败多半是网站拒绝访问，不要一直请求
+                break
+    return failed
+
+
+def merge_commodities() -> pd.DataFrame:
+    """2019-09-30 及以前用交易所，之后用新浪，一天只用一个来源。"""
+    a = pd.concat([pd.read_parquet(f) for f in sorted((OUT / "commodity_exchange").glob("*.parquet"))])
+    b = pd.concat([pd.read_parquet(f) for f in sorted((OUT / "commodity_sina").glob("*.parquet"))])
+    a, b = a.assign(source="交易所"), b[b["date"] > config.S5_EXCHANGE_END].assign(source="新浪")
+    return pd.concat([a, b], ignore_index=True).sort_values(["symbol", "date"], ignore_index=True)
+
+
+def download_commodities() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    print(f"下载新浪商品期货 {len(contracts())} 个合约 ...", flush=True)
+    download_sina()
+    print("下载交易所商品期货（每家交易所一个线程，逐日请求）...", flush=True)
+    with ThreadPoolExecutor(len(config.S5_EXCHANGE)) as pool:
+        failed = sum(pool.map(download_exchange, config.S5_EXCHANGE), [])
+    if failed:
+        raise SystemExit(f"交易所这些月份没有下载成功：{failed}，重新运行即可补齐")
+    dl.save(merge_commodities(), OUT / "commodity.parquet")
 
 
 def download_ih() -> None:
@@ -158,8 +239,15 @@ def check() -> list[str]:
     rf = pd.read_parquet(OUT / "rf.parquet")
     lines.append(f"一年期国债利率：{len(rf)} 行，{rf['date'].min()} 至 {rf['date'].max()}，"
                  f"范围 {rf['y1'].min():.2%} 至 {rf['y1'].max():.2%}")
-    com = pd.concat([pd.read_parquet(f) for f in (OUT / "commodity").glob("*.parquet")])
+    com = pd.read_parquet(OUT / "commodity.parquet")
     com["v"] = com["symbol"].str[:-4]
+    # 两个来源重叠的日子（同一合约、同一天）收盘价应当一致
+    sina = pd.concat([pd.read_parquet(f) for f in (OUT / "commodity_sina").glob("*.parquet")])
+    both = com[com["source"] == "交易所"].merge(sina, on=["date", "symbol"], suffixes=("", "_sina"))
+    both = both[(both["volume"] > 0) & (both["close"] > 0)]
+    gap = (both["close"] / both["close_sina"] - 1).abs()
+    lines.append(f"商品期货两个来源重叠 {len(both)} 行：收盘价一致的占 {(gap < 1e-6).mean():.2%}，"
+                 f"最大相差 {gap.max():.2%}；持仓量一致的占 {(both['oi'] == both['oi_sina']).mean():.2%}")
     for v, g in com.groupby("v"):
         days = set(g.loc[g["oi"] > 0, "date"])
         lines.append(f"{v}：{g['symbol'].nunique()} 个合约，{len(g)} 行，{g['date'].min()} 至 "
@@ -183,7 +271,6 @@ def main() -> None:
             dl.save(df, path)
     print("下载 IH 期货 ...", flush=True)
     download_ih()
-    print(f"下载商品期货 {len(contracts())} 个合约 ...", flush=True)
     download_commodities()
     lines = check()
     (OUT / "check.txt").write_text("\n".join(lines), encoding="utf-8")
