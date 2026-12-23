@@ -9,6 +9,7 @@
     bond.parquet         date、total（财富指数）、clean（净价指数）、source
     gold.parquet         华安黄金 ETF 518880：date、close
     rf.parquet           一年期国债收益率：date、y1（小数，0.02 = 2%）
+    dce_manual/          手动下载的大商所豆粕年度文件（官网拒绝程序访问）
     commodity_exchange/M_2016-01.parquet ...   2019-09-30 及以前，大商所、上期所、郑商所官网
     commodity_sina/M2105.parquet ...           之后，新浪逐合约（新浪没有更早到期的合约）
     commodity.parquet    两段合并：date、symbol、close、volume、oi、source
@@ -18,8 +19,11 @@
 以及 data/raw/index/sh.000016.parquet（上证50 指数日线）。
 """
 
+import csv
+import io
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 import pandas as pd
@@ -115,7 +119,7 @@ def download_sina() -> None:
 def normalize_exchange(df: pd.DataFrame, variety: str, day: str) -> pd.DataFrame:
     """交易所某一天的全部行情 → 只留一个品种，合约代码统一成 M2105 这种写法。
 
-    大商所是小写（m1605）；郑商所只有三位数字（TA605），年份的十位按"不早于当天所在年份"补上。
+    郑商所只有三位数字（TA605），年份的十位按"不早于当天所在年份"补上。
     """
     d = df[df["variety"].astype(str).str.upper().str.strip() == variety]
     sym = d["symbol"].astype(str).str.upper().str.strip()
@@ -142,11 +146,83 @@ def exchange_months() -> dict[str, list[str]]:
     return {m: g.tolist() for m, g in cal.groupby(cal.str[:7])}
 
 
+def read_tables(raw: bytes) -> list[pd.DataFrame]:
+    """大商所年度文件 → 表格。只看内容不看扩展名：官网 2016 年前后是 zip 里放 csv，
+    之后有的叫 .csv 其实是 xlsx。"""
+    if raw[:2] == b"PK":
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            if "xl/workbook.xml" not in z.namelist():
+                return [t for n in z.namelist() if not n.endswith("/") for t in read_tables(z.read(n))]
+        sheets = pd.read_excel(io.BytesIO(raw), header=None, dtype=str, engine="openpyxl", sheet_name=None)
+    elif raw[:4] == b"\xd0\xcf\x11\xe0":
+        sheets = pd.read_excel(io.BytesIO(raw), header=None, dtype=str, engine="xlrd", sheet_name=None)
+    else:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("gb18030")
+        sheets = {0: pd.DataFrame(list(csv.reader(io.StringIO(text))), dtype=object)}
+    out = []
+    for t in sheets.values():
+        t = t.fillna("").astype(str).apply(lambda c: c.str.strip())
+        head = [i for i in range(min(10, len(t))) if {"合约", "日期"} <= set(t.iloc[i])]
+        if head:
+            body = t.iloc[head[0] + 1:].copy()
+            body.columns = t.iloc[head[0]]
+            out.append(body)
+    return out
+
+
+def parse_dce_yearly(raw: bytes) -> pd.DataFrame:
+    """一个年度文件里的豆粕合约：date、symbol、close、volume、oi。"""
+    parts = []
+    for t in read_tables(raw):
+        need = ["合约", "日期", "收盘价", "成交量", "持仓量"]
+        if miss := [c for c in need if c not in t.columns]:
+            raise ValueError(f"缺少列 {miss}，实际列名 {list(t.columns)}")
+        t = t[t["合约"].str.fullmatch(r"[mM]\d{4}")]
+        d = pd.DataFrame({"date": pd.to_datetime(t["日期"].str.replace(r"\D", "", regex=True).str[:8],
+                                                 format="%Y%m%d").dt.strftime("%Y-%m-%d"),
+                          "symbol": t["合约"].str.upper()})
+        for a, b in (("收盘价", "close"), ("成交量", "volume"), ("持仓量", "oi")):
+            d[b] = pd.to_numeric(t[a].str.replace(",", ""), errors="coerce")
+        parts.append(d)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
+
+
+def import_dce() -> list[str]:
+    """大商所官网拒绝程序访问，豆粕改读手动下载的年度文件（data/raw/multi/dce_manual/）。
+
+    返回缺数据的月份。逐月要求每个交易日都有豆粕持仓，缺一天就不写这个月。
+    """
+    folder, parts = OUT / "dce_manual", []
+    for f in sorted(folder.glob("*")) if folder.exists() else []:
+        try:
+            d = parse_dce_yearly(f.read_bytes())
+        except Exception as e:
+            raise SystemExit(f"读不懂 {f.name}：{e}")
+        if d.empty:
+            raise SystemExit(f"{f.name} 里没有豆粕合约，请确认品种选的是“豆粕”，不是“豆粕期权”")
+        print(f"  {f.name}：{d['date'].min()} 至 {d['date'].max()}，{len(d)} 行")
+        parts.append(d)
+    df = pd.concat(parts).drop_duplicates() if parts else pd.DataFrame(columns=["date", "symbol", "oi"])
+    if df.duplicated(["date", "symbol"]).any():
+        raise SystemExit("豆粕年度文件之间有互相矛盾的行")
+    missing = []
+    for month, days in exchange_months().items():
+        m = df[df["date"].isin(days)]
+        if set(m.loc[m["oi"] > 0, "date"]) == set(days):
+            dl.save(m, OUT / "commodity_exchange" / f"M_{month}.parquet")
+        else:
+            missing.append(f"M {month}")
+    return missing
+
+
 def download_exchange(variety: str) -> list[str]:
     """2019-09-30 及以前：交易所官网逐日下载，每月存一个文件。返回失败的月份。"""
     import akshare as ak
     ex = config.S5_EXCHANGE[variety]
-    f = {"DCE": ak.futures_daily_dce, "SHFE": ak.futures_daily_shfe, "CZCE": ak.futures_daily_czce}[ex]
+    f = {"SHFE": ak.futures_daily_shfe, "CZCE": ak.futures_daily_czce}[ex]
 
     def one(day):
         df = normalize_exchange(f(date=day.replace("-", "")), variety, day)
@@ -178,7 +254,9 @@ def merge_commodities() -> pd.DataFrame:
     """2019-09-30 及以前用交易所，之后用新浪，一天只用一个来源。"""
     a = pd.concat([pd.read_parquet(f) for f in sorted((OUT / "commodity_exchange").glob("*.parquet"))])
     b = pd.concat([pd.read_parquet(f) for f in sorted((OUT / "commodity_sina").glob("*.parquet"))])
-    a, b = a.assign(source="交易所"), b[b["date"] > config.S5_EXCHANGE_END].assign(source="新浪")
+    # 交易所文件里有全部月份的合约，只留登记过的交割月份（豆粕、PTA 只用 1、5、9 月）
+    use = [int(s[-2:]) in config.S5_COMMODITIES[s[:-4]] for s in a["symbol"]]
+    a, b = a[use].assign(source="交易所"), b[b["date"] > config.S5_EXCHANGE_END].assign(source="新浪")
     return pd.concat([a, b], ignore_index=True).sort_values(["symbol", "date"], ignore_index=True)
 
 
@@ -186,9 +264,15 @@ def download_commodities() -> None:
     from concurrent.futures import ThreadPoolExecutor
     print(f"下载新浪商品期货 {len(contracts())} 个合约 ...", flush=True)
     download_sina()
-    print("下载交易所商品期货（每家交易所一个线程，逐日请求）...", flush=True)
+    print("读取手动下载的大商所豆粕年度文件 ...", flush=True)
+    no_dce = import_dce()
+    print("下载上期所、郑商所商品期货（各一个线程，逐日请求）...", flush=True)
     with ThreadPoolExecutor(len(config.S5_EXCHANGE)) as pool:
         failed = sum(pool.map(download_exchange, config.S5_EXCHANGE), [])
+    if no_dce:
+        print(f"豆粕缺 {len(no_dce)} 个月：{no_dce[0]} 至 {no_dce[-1]}。请在大商所官网“历史数据”页下载这些年份的"
+              f"豆粕文件，放进 {OUT / 'dce_manual'}")
+    failed += no_dce
     if failed:
         raise SystemExit(f"交易所这些月份没有下载成功：{failed}，重新运行即可补齐")
     dl.save(merge_commodities(), OUT / "commodity.parquet")

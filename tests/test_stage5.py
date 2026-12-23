@@ -185,6 +185,33 @@ def test_download_contracts():
     print("test_download_contracts 通过")
 
 
+def test_dce_yearly():
+    """大商所年度文件的几种格式：zip 里的 GBK csv、叫 .csv 的 xlsx、普通 xlsx。"""
+    import io
+    import zipfile
+    import download_multi_asset as dm
+    want = [("2016-01-04", "M1605", 2400.0, 1200.0, 3000.0), ("2016-01-05", "M1609", 2410.0, 5.0, 60.0)]
+    text = ("合约,日期,前收盘价,收盘价,成交量,成交金额,持仓量\r\n"
+            'm1605,20160104,2390,"2,400","1,200",9,"3,000"\r\n'
+            "m1609,20160105,2400,2410,5,9,60\r\n"
+            "m1605-C-2400,20160105,1,1,1,1,1\r\n小计,,,,,,\r\n")
+    z = io.BytesIO()
+    with zipfile.ZipFile(z, "w") as f:
+        f.writestr("m.csv", text.encode("gb18030"))
+    x = io.BytesIO()
+    with pd.ExcelWriter(x) as w:
+        pd.DataFrame([["m1605", 20160104, 2400, 1200, 3000], ["m1609", 20160105, 2410, 5, 60]],
+                     columns=["合约", "日期", "收盘价", "成交量", "持仓量"]).to_excel(w, index=False, startrow=1)
+    d = io.BytesIO()
+    pd.DataFrame({"合约": ["m1605", "m1609"], "日期": pd.to_datetime(["2016-01-04", "2016-01-05"]),
+                  "收盘价": [2400, 2410], "成交量": [1200, 5], "持仓量": [3000, 60]}).to_excel(d, index=False)
+    for raw in (z, x, d):
+        got = dm.parse_dce_yearly(raw.getvalue())
+        assert [tuple(r) for r in got.itertuples(index=False)] == want, got
+    assert dm.parse_dce_yearly(text.replace("m16", "y16").encode()).empty        # 下错品种
+    print("test_dce_yearly 通过")
+
+
 def test_download_flow():
     """假的下载接口：交易所逐月、新浪逐合约、合并、断点续传都走一遍。"""
     import types
@@ -206,8 +233,13 @@ def test_download_flow():
             return pd.DataFrame(columns=["date", "close", "volume", "hold"])
         return pd.DataFrame({"date": list(px), "close": list(px.values()), "volume": 1, "hold": 2})
 
-    fake = types.SimpleNamespace(futures_daily_dce=exchange("M", "m2001"), futures_daily_shfe=exchange("CU", "CU2001"),
-                                 futures_daily_czce=exchange("TA", "TA001"), futures_zh_daily_sina=sina)
+    # TA006 不是登记过的交割月份，合并时要去掉
+    def czce(date):
+        d = exchange("TA", "TA001")(date)
+        return pd.concat([d, d.assign(symbol="TA006")], ignore_index=True)
+
+    fake = types.SimpleNamespace(futures_daily_shfe=exchange("CU", "CU2001"),
+                                 futures_daily_czce=czce, futures_zh_daily_sina=sina)
     with tempfile.TemporaryDirectory() as tmp:
         old = (config.RAW_DIR, dm.OUT, dm.time.sleep, sys.modules.get("akshare"))
         config.RAW_DIR, dm.OUT, dm.time.sleep = Path(tmp), Path(tmp) / "multi", lambda s: None
@@ -215,13 +247,24 @@ def test_download_flow():
         try:
             (Path(tmp) / "index").mkdir()
             pd.DataFrame({"date": list(px)}).to_parquet(Path(tmp) / "index" / "sh.000852.parquet")
+            try:
+                dm.download_commodities()
+                raise AssertionError("缺豆粕时应当停下")
+            except SystemExit as e:
+                assert "M 2019-08" in str(e) and not (dm.OUT / "commodity.parquet").exists()
+            (dm.OUT / "dce_manual").mkdir()
+            ds = [d for d in px if d <= "2019-09-30"]
+            pd.DataFrame({"合约": "m2001", "日期": [d.replace("-", "") for d in ds], "收盘价": [px[d] for d in ds],
+                          "成交量": 1, "持仓量": 2}).to_excel(dm.OUT / "dce_manual" / "豆粕.xlsx", index=False)
             dm.download_commodities()
             c = pd.read_parquet(dm.OUT / "commodity.parquet")
+            assert set(c["symbol"].str[-2:]) <= {f"{m:02d}" for m in range(1, 13)} and "TA2006" not in set(
+                c.loc[c["source"] == "交易所", "symbol"])
             assert not c.duplicated(["date", "symbol"]).any()
             assert c.loc[c["source"] == "交易所", "date"].max() == "2019-09-30"
             assert c.loc[c["source"] == "新浪", "date"].min() == "2019-10-01"
-            m = c[c["symbol"] == "TA2001"].set_index("date")["close"]
-            assert m.to_dict() == px                       # 两段接起来，一天不多一天不少
+            for s in ("TA2001", "M2001"):
+                assert c[c["symbol"] == s].set_index("date")["close"].to_dict() == px                       # 两段接起来，一天不多一天不少
             n = len(calls)
             dm.download_commodities()
             assert len(calls) == n                         # 续传不重复请求
@@ -304,6 +347,7 @@ if __name__ == "__main__":
     test_spread()
     test_choose()
     test_download_contracts()
+    test_dce_yearly()
     test_download_flow()
     test_end_to_end()
     print("全部通过")

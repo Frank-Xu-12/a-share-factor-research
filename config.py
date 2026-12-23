@@ -272,7 +272,7 @@ ML_HEDGES = ("H0", "H3")           # H0 主结果；H3 是第三轮按规则选�
 S5_COV_WINDOW = 252                # 协方差、C1 波动率的窗口（交易日）
 S5_COMMODITIES = {                 # 品种：可持有的合约月份
     "M": (1, 5, 9), "CU": tuple(range(1, 13)), "TA": (1, 5, 9)}
-S5_EXCHANGE = {"M": "DCE", "CU": "SHFE", "TA": "CZCE"}
+S5_EXCHANGE = {"CU": "SHFE", "TA": "CZCE"}   # 逐日下载；豆粕读大商所年度文件
 S5_EXCHANGE_END = "2019-09-30"     # 商品期货：到这天为止用交易所官网，之后用新浪
 S5_COST = {"equity_index": 0.0005, "equity_stock": COST_PER_SIDE, "bond": 0.0002, "gold": 0.0002,
            "commodity": 0.0002, "future": 0.0002}
