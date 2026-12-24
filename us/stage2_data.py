@@ -297,6 +297,7 @@ def load_all() -> dict:
     ev = seg_ev.assign(code=seg_ev["code"].map(final))
     fac = split_factor(b["price"], b["close"])
     b["shares"], b["cik"] = daily_shares(ev, fac, b["price"])
+    b["factor"] = fac
     turn = b["volume"] / b["shares"]
     b["shares"] = b["shares"].where(turn.rolling(21, min_periods=5).median() < 1.0)   # 月中位换手 >100%/日必为错配
     a = pd.read_parquet(C.RAW / "alpaca" / "assets.parquet").drop_duplicates("symbol")
