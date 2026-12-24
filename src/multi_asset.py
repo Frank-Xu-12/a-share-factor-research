@@ -58,6 +58,29 @@ def commodity_returns(raw: pd.DataFrame, cal: pd.DatetimeIndex) -> tuple[pd.Seri
     return ret - rolled * 2 * config.S5_COST["commodity"], held
 
 
+def series(path, col: str, cal: pd.DatetimeIndex) -> pd.Series:
+    """读一列价格，对齐到 A 股交易日；个别缺失的日子沿用前一天，变动并入下一天。"""
+    df = pd.read_parquet(path)
+    s = pd.Series(pd.to_numeric(df[col], errors="coerce").to_numpy(), index=pd.to_datetime(df["date"]))
+    return s.sort_index().reindex(cal, method="ffill")
+
+
+def asset_daily(folder, idx: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """四类资产的日收益（列是 ASSETS）、每个商品品种的日收益、每天收盘后持有的合约。回测和模拟盘共用。"""
+    cal = pd.DatetimeIndex(idx["date"])
+    com = pd.read_parquet(folder / "commodity.parquet")
+    v_of = com["symbol"].str[:-4]
+    parts, held = {}, {}
+    for v in config.S5_COMMODITIES:
+        parts[v], held[v] = commodity_returns(com[v_of == v], cal)
+    daily = pd.DataFrame({
+        "equity": idx.set_index("date")["close"].pct_change(),
+        "bond": series(folder / "bond.parquet", "total", cal).pct_change(),
+        "gold": series(folder / "gold.parquet", "close", cal).pct_change(),
+        "commodity": pd.DataFrame(parts).mean(axis=1, skipna=False)})
+    return daily, pd.DataFrame(parts), pd.DataFrame(held)
+
+
 # ---------------------------------------------------------------------------
 # 2. 风险平价权重
 # ---------------------------------------------------------------------------
