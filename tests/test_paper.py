@@ -293,6 +293,22 @@ def main_at(action: str, date: str) -> int:
         run_paper.check_time = old
 
 
+def test_download_action():
+    """提前下载：指数和期货先下并检查日期，过期就停，不再去下个股。"""
+    calls = []
+    old = paper.download_assets, paper.check_assets, paper.download_stocks, run_paper.check_time
+    try:
+        run_paper.check_time = lambda d: None
+        paper.download_assets = lambda d: calls.append("assets")
+        paper.check_assets = lambda f, d: calls.append("check")
+        paper.download_stocks = lambda d, m, shares: calls.append(("stocks", m, shares))
+        assert run_paper.main(["download", "--date", "2026-12-23"]) == 0
+        assert calls == ["assets", "check", ("stocks", False, True)]
+    finally:
+        paper.download_assets, paper.check_assets, paper.download_stocks, run_paper.check_time = old
+    print("test_download_action 通过")
+
+
 def test_download_stocks():
     """假的 BaoStock：只下新日期；月中不存月末名单；股本断点续传，没有报告的股票不重复查。"""
     import download
@@ -347,7 +363,7 @@ def test_download_stocks():
 
 if __name__ == "__main__":
     # 可以只跑其中几个，例如 python tests/test_paper.py replay
-    tests = {"dates": test_dates, "records": test_records, "download": test_download_stocks,
+    tests = {"dates": test_dates, "records": test_records, "download": test_download_stocks, "action": test_download_action,
              "backtest": test_same_as_backtest, "replay": test_replay}
     for name in sys.argv[1:] or tests:
         tests[name]()

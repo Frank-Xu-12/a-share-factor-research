@@ -107,6 +107,9 @@ def main(argv=None) -> int:
         if (plans / f"{date}.json").exists():
             raise SystemExit(f"{date} 的计划已经存在，不能覆盖")
     if not args.no_download:
+        if args.action == "download":          # 提前演练：几分钟的指数和期货先跑，有问题早发现
+            paper.download_assets(date)
+            paper.check_assets(paper.PAPER / "assets", date)
         paper.download_stocks(date, month_end, shares=args.action != "settle")
         if args.action != "download":
             paper.download_assets(date)
