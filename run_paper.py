@@ -109,14 +109,18 @@ def main(argv=None) -> int:
     if not args.no_download:
         if args.action == "download":          # 提前演练：几分钟的指数和期货先跑，有问题早发现
             paper.download_assets(date)
-            paper.check_assets(paper.PAPER / "assets", date)
+            paper.check_assets(paper.PAPER / "assets", date, etf=False)
         paper.download_stocks(date, month_end, shares=args.action != "settle")
         if args.action != "download":
             paper.download_assets(date)
+        if args.action != "plan":              # 出计划用不到 ETF，不让它的限流耽误计划
+            missing = paper.download_etf(date)
+            if missing:
+                print(f"ETF {missing} 这次没取到，不影响出计划；结算前过一两个小时重新运行就会接着取")
     if args.action == "download":
         print("下载完成，没有计算任何因子或收益")
         return 0
-    paper.check_assets(paper.PAPER / "assets", date)
+    paper.check_assets(paper.PAPER / "assets", date, etf=args.action == "settle")
     d, pool, days = panel(date)
     if args.action == "plan":
         plan = paper.make_plan(date, d, pool, paper.PAPER / "assets")

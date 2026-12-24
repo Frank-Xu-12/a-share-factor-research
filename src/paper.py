@@ -174,54 +174,86 @@ def get_etf(symbol: str) -> pd.DataFrame:
     return df.rename(columns={"日期": "date", "收盘": "close"})[["date", "close"]]
 
 
+def last_date(path: Path) -> str:
+    return str(pd.read_parquet(path, columns=["date"])["date"].max())[:10] if path.exists() else ""
+
+
 def download_assets(date: str) -> None:
-    """国债指数、黄金 ETF、商品期货、利率、中证1000 指数和 ETF 版要用的基金，每次全部重新取到 date。"""
+    """国债指数、黄金 ETF、利率、中证1000 指数和商品期货，取到 date。已经更新到 date 的不再重取。"""
     import download_akshare as dl
     import download_multi_asset as dm
     out = PAPER / "assets"
-    dm.END = date
-    print("下载指数、国债、黄金、利率和 ETF ...", flush=True)
-    dl.save(dm.get_bond(), out / "bond.parquet")
-    dl.save(dm.get_gold(), out / "gold.parquet")
-    dm.START = history_start(date)
-    dl.save(get_rf(date), out / "rf.parquet")
-    try:
-        idx = dl.retry(dl.index_from_sina, dl.INDEXES[INDEX])
-    except Exception:
-        with config_as(END_DATE=date):
-            idx = dl.retry(dl.index_from_em, dl.INDEXES[INDEX])
-    dl.save(dm.clip(idx), out / "index" / f"{INDEX}.parquet")
-    for s in sum(config.PAPER_ETF.values(), ()):
-        dl.save(dm.clip(dl.retry(get_etf, s)), out / f"etf_{s}.parquet")
-        time.sleep(1)
-    every, must = paper_contracts(date)
-    print(f"下载商品期货 {len(every)} 个合约 ...", flush=True)
-    parts, bad = [], []
-    for s in every:
+    dm.START, dm.END = history_start(date), date
+
+    def index():
         try:
-            df = dl.retry(dm.get_contract, s, tries=2)
-            if df.empty:
-                raise RuntimeError("没有数据")
-            parts.append(df)
+            return dl.retry(dl.index_from_sina, dl.INDEXES[INDEX])
+        except Exception:
+            with config_as(END_DATE=date):
+                return dl.retry(dl.index_from_em, dl.INDEXES[INDEX])
+
+    def commodity():
+        every, must = paper_contracts(date)
+        print(f"下载商品期货 {len(every)} 个合约 ...", flush=True)
+        parts, bad = [], []
+        for s in every:
+            try:
+                df = dl.retry(dm.get_contract, s, tries=2)
+                if df.empty:
+                    raise RuntimeError("没有数据")
+                parts.append(df)
+            except Exception as e:
+                if s in must:
+                    bad.append(f"{s}（{e}）")
+            time.sleep(1)
+        if bad:
+            raise SystemExit(f"这些商品合约没有下载成功：{bad}，过一会儿重新运行")
+        return pd.concat(parts, ignore_index=True)
+
+    print("下载国债、黄金、利率、指数和商品 ...", flush=True)
+    for name, get in (("bond", dm.get_bond), ("gold", dm.get_gold), ("rf", lambda: get_rf(date)),
+                      (f"index/{INDEX}", lambda: dm.clip(index())), ("commodity", commodity)):
+        path = out / f"{name}.parquet"
+        if last_date(path) == date:
+            print(f"  {name} 已经是 {date} 的，跳过")
+        else:
+            dl.save(get(), path)
+
+
+def download_etf(date: str) -> list[str]:
+    """ETF 版用的四只基金，返回没取到的代码。
+
+    东方财富请求密了会临时限流，所以每只只试一次、间隔 30 秒，失败就停，留到下次再取。
+    出计划用不到这些数据，只有结算才用，所以取不到不影响出计划。
+    """
+    import download_akshare as dl
+    import download_multi_asset as dm
+    dm.START, dm.END = "2025-01-01", date
+    todo = [s for s in sum(config.PAPER_ETF.values(), ())
+            if last_date(PAPER / "assets" / f"etf_{s}.parquet") != date]
+    for k, s in enumerate(todo):
+        if k:
+            time.sleep(config.PAPER_ETF_PAUSE)
+        try:
+            dl.save(dm.clip(get_etf(s)), PAPER / "assets" / f"etf_{s}.parquet")
         except Exception as e:
-            if s in must:
-                bad.append(f"{s}（{e}）")
-        time.sleep(1)
-    if bad:
-        raise SystemExit(f"这些商品合约没有下载成功：{bad}，过一会儿重新运行")
-    dl.save(pd.concat(parts, ignore_index=True), out / "commodity.parquet")
+            print(f"  ETF {s} 没有取到：{e}")
+            return todo[k:]
+    return []
 
 
-def check_assets(folder: Path, date: str) -> None:
-    """每份数据都必须更新到 date 当天，否则不出计划、不结算。"""
-    files = [folder / "index" / f"{INDEX}.parquet", folder / "bond.parquet", folder / "gold.parquet",
-             folder / "commodity.parquet"] + sorted(folder.glob("etf_*.parquet"))
-    late = {f.name: str(pd.read_parquet(f)["date"].max()) for f in files}
-    com = pd.read_parquet(folder / "commodity.parquet")
-    late |= {v: str(g["date"].max()) for v, g in com.groupby(com["symbol"].str[:-4])}
-    late = {k: v for k, v in late.items() if v[:10] != date}
+def check_assets(folder: Path, date: str, etf: bool) -> None:
+    """每份数据都必须更新到 date 当天，否则不出计划、不结算。etf=True 时也检查 ETF 版的四只基金。"""
+    files = [f"index/{INDEX}", "bond", "gold", "commodity"]
+    if etf:
+        files += [f"etf_{s}" for s in sum(config.PAPER_ETF.values(), ())]
+    late = {f: last_date(folder / f"{f}.parquet") or "没有文件" for f in files}
+    if (folder / "commodity.parquet").exists():
+        com = pd.read_parquet(folder / "commodity.parquet")
+        late |= {v: str(g["date"].max())[:10] for v, g in com.groupby(com["symbol"].str[:-4])}
+    late = {k: v for k, v in late.items() if v != date}
     if late:
-        raise SystemExit(f"这些数据还没更新到 {date}：{late}。多半是网站当晚还没发布，晚些再运行")
+        raise SystemExit(f"这些数据还没更新到 {date}：{late}。多半是网站当晚还没发布或临时限流，过一两个小时再运行")
 
 
 # ---------------------------------------------------------------------------

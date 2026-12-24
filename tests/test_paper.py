@@ -296,17 +296,65 @@ def main_at(action: str, date: str) -> int:
 def test_download_action():
     """提前下载：指数和期货先下并检查日期，过期就停，不再去下个股。"""
     calls = []
-    old = paper.download_assets, paper.check_assets, paper.download_stocks, run_paper.check_time
+    old = paper.download_assets, paper.check_assets, paper.download_stocks, run_paper.check_time, paper.download_etf
     try:
         run_paper.check_time = lambda d: None
         paper.download_assets = lambda d: calls.append("assets")
-        paper.check_assets = lambda f, d: calls.append("check")
+        paper.check_assets = lambda f, d, etf: calls.append(("check", etf))
         paper.download_stocks = lambda d, m, shares: calls.append(("stocks", m, shares))
+        paper.download_etf = lambda d: calls.append("etf") or ["159985"]       # ETF 限流也算下载完成
         assert run_paper.main(["download", "--date", "2026-12-23"]) == 0
-        assert calls == ["assets", "check", ("stocks", False, True)]
+        assert calls == ["assets", ("check", False), ("stocks", False, True), "etf"]
     finally:
-        paper.download_assets, paper.check_assets, paper.download_stocks, run_paper.check_time = old
+        (paper.download_assets, paper.check_assets, paper.download_stocks, run_paper.check_time,
+         paper.download_etf) = old
     print("test_download_action 通过")
+
+
+def test_download_assets():
+    """已经更新到当天的文件不重取；ETF 限流就停在那只，下次接着取；ETF 过期只挡结算、不挡计划。"""
+    import download_akshare as dl
+    import download_multi_asset as dm
+    day, asked = "2026-12-23", []
+    one = lambda name, **kw: pd.DataFrame({"date": ["2025-06-02", day], **(kw or {"close": 1.0})})  # noqa: E731
+
+    def got(name, df):
+        asked.append(name)
+        return df
+
+    def etf(s):
+        asked.append(s)
+        if s == "159980" and len(asked) < 60:
+            raise RuntimeError("限流")
+        return one(s)
+
+    old = (dm.get_bond, dm.get_gold, dm.get_contract, dl.index_from_sina, paper.get_rf, paper.get_etf, paper.time,
+           paper.PAPER, config.PAPER_ETF_PAUSE, dm.START, dm.END)
+    try:
+        dm.get_bond, dm.get_gold = lambda: got("bond", one("b")), lambda: got("gold", one("g"))
+        dm.get_contract = lambda s: got(s, one(s, symbol=s, close=1.0))
+        dl.index_from_sina = lambda s: got("index", one(s))
+        paper.get_rf, paper.get_etf = lambda d: got("rf", one("rf")), etf
+        paper.time, config.PAPER_ETF_PAUSE = type("T", (), {"sleep": staticmethod(lambda s: None)}), 0
+        with tempfile.TemporaryDirectory() as tmp:
+            paper.PAPER = Path(tmp)
+            paper.download_assets(day)
+            assert {"bond", "gold", "rf", "index", "M2705"} <= set(asked)
+            n = len(asked)
+            paper.download_assets(day)
+            assert len(asked) == n                                       # 全部跳过
+            asked.clear()
+            assert paper.download_etf(day) == ["159980", "159981"]
+            assert asked == ["511260", "159985", "159980"]               # 失败后不再请求后面的
+            paper.check_assets(Path(tmp) / "assets", day, etf=False)
+            expect_exit(lambda: paper.check_assets(Path(tmp) / "assets", day, etf=True), "159980")
+            asked[:] = ["x"] * 60
+            assert paper.download_etf(day) == [] and asked[60:] == ["159980", "159981"]
+            paper.check_assets(Path(tmp) / "assets", day, etf=True)
+    finally:
+        (dm.get_bond, dm.get_gold, dm.get_contract, dl.index_from_sina, paper.get_rf, paper.get_etf, paper.time,
+         paper.PAPER, config.PAPER_ETF_PAUSE, dm.START, dm.END) = old
+    print("test_download_assets 通过")
 
 
 def test_download_stocks():
@@ -364,6 +412,7 @@ def test_download_stocks():
 if __name__ == "__main__":
     # 可以只跑其中几个，例如 python tests/test_paper.py replay
     tests = {"dates": test_dates, "records": test_records, "download": test_download_stocks, "action": test_download_action,
+             "assets": test_download_assets,
              "backtest": test_same_as_backtest, "replay": test_replay}
     for name in sys.argv[1:] or tests:
         tests[name]()
