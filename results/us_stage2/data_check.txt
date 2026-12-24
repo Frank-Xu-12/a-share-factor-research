@@ -1,0 +1,26 @@
+① 已知退市股 28/30 有最后行情，其中有总股本的 26
+没有行情的： ['FRC', 'SBNY']
+总股本来源 {'cover': 0.898, 'CommonStockSharesOutstanding': 0.091, 'WeightedAverageNumberOfSharesOutstandingBasic': 0.011, 'EntityCommonStockSharesOutstanding': 0.0} 改代码接上 526
+②③
+            n     覆盖   在市覆盖  后来退市覆盖  后来退市占比  当年消失代码数
+date                                               
+2017  1500.0  0.961  0.961   0.959   0.306      251
+2018  1500.0  0.954  0.957   0.946   0.280      227
+2019  1500.0  0.957  0.958   0.954   0.242      250
+2020  1500.0  0.952  0.954   0.946   0.215      232
+2021  1500.0  0.948  0.952   0.932   0.198      252
+2022  1500.0  0.954  0.955   0.947   0.161      265
+2023  1500.0  0.957  0.958   0.951   0.125      329
+2024  1500.0  0.952  0.952   0.947   0.092      309
+2025  1500.0  0.939  0.939   0.937   0.057      420
+2026  1500.0  0.935  0.936   0.931   0.020      330
+最近一月缺总股本的前 40 个： [('ANT', 'Anthropic, PBC Class A Commo'), ('GOOGL', 'Alphabet Inc. Class A Common'), ('BRK.B', 'BERKSHIRE HATHAWAY Class B'), ('COHR', 'Coherent Corp.'), ('DRAM#2026-04-02', ''), ('ACN', 'Accenture PLC'), ('SPOT', 'Spotify Technology S.A.'), ('NU', 'Nu Holdings Ltd.'), ('UPS', 'United Parcel Service, Inc. '), ('B', 'Barrick Mining Corporation'), ('BNY#2026-05-21', ''), ('LEN', 'Lennar Corporation Class A'), ('HSY', 'The Hershey Company'), ('FOXA', 'Fox Corporation Class A Comm'), ('VMRK', 'Vivmark Residential'), ('P#2026-04-17', ''), ('ECHO#2026-06-24', ''), ('IR', 'Ingersoll Rand Inc. Common S'), ('LHX', 'L3Harris Technologies, Inc.'), ('VYLR', 'Vylor Inc.'), ('IBN', 'ICICI Bank Limited'), ('CAG', 'Conagra Brands, Inc.'), ('FWONK', 'Liberty Media Corporation Se'), ('ONON', 'On Holding AG'), ('STRC#2025-07-30', ''), ('CCEP', 'Coca-Cola Europacific Partne'), ('GRAB', 'Grab Holdings Limited Class '), ('CORZ#2024-01-24', ''), ('BRK.A', 'Berkshire Hathaway Inc.'), ('SW', 'Smurfit WestRock plc'), ('BSP', 'Bending Spoons S.p.A. Ordina'), ('STLA', 'Stellantis N.V.'), ('CNH', 'CNH INDUSTRIAL N.V.'), ('RRX', 'Regal Rexnord Corporation'), ('VSXY', 'Victorias Secret & Co.'), ('HZN#2026-11-16', ''), ('PBR.A', 'Petroleo Brasileiro S.A.-Pet'), ('RVTY', 'Revvity, Inc.'), ('ORKA', 'Oruka Therapeutics, Inc. Com'), ('BB', 'BlackBerry Limited')]
+④
+AAPL 2024-06-28 总股本 15,334 百万，市值 3,230 十亿，21 日平均换手 0.57%
+KO 2023-12-29 总股本 4,323 百万，市值 255 十亿，21 日平均换手 0.37%
+TWTR 2022-06-30 总股本 764 百万，市值 29 十亿，21 日平均换手 2.00%
+SIVB 2022-12-30 总股本 59 百万，市值 14 十亿，21 日平均换手 1.96%
+NVDA 2024-06-28 总股本 24,600 百万，市值 3,039 十亿，21 日平均换手 1.65%
+TSLA 2022-12-30 总股本 3,158 百万，市值 389 十亿，21 日平均换手 4.54%
+PG 2024-06-28 总股本 2,360 百万，市值 389 十亿，21 日平均换手 0.27%
+BA 2020-12-31 总股本 565 百万，市值 121 十亿，21 日平均换手 3.43%

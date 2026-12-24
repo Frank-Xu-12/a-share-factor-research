@@ -105,3 +105,82 @@ def test_gone_loss_only_hits_long():
     p, spy, rf = _toy(gone=True)
     x = B.run(p, "turn21", spy, rf, gone_loss=0.3)
     assert x["stock"].iloc[0] == pytest.approx(0.5 * (1.02 * 0.7 - 1) + 0.5 * 0.02)
+
+
+def test_sec_share_choice():
+    import sec_shares as S
+    num = pd.DataFrame([
+        # A：封面分两类披露，要加总；资产负债表数字优先级低，忽略
+        ("A", S.TAGS[0], 20200401, 0, "ClassOfStock=ClassA;", 100),
+        ("A", S.TAGS[0], 20200401, 0, "ClassOfStock=ClassB;", 20),
+        ("A", S.TAGS[1], 20200331, 0, None, 999),
+        # B：有合计用合计；旧日期不用
+        ("B", S.TAGS[1], 20200331, 0, None, 50),
+        ("B", S.TAGS[1], 20200331, 0, "ClassOfStock=ClassA;", 30),
+        ("B", S.TAGS[1], 20191231, 0, None, 40),
+        # C：只有加权平均，取单季而不是全年
+        ("C", S.TAGS[2], 20200630, 1, None, 7), ("C", S.TAGS[2], 20200630, 2, None, 8),
+    ], columns=["adsh", "tag", "ddate", "qtrs", "segments", "value"])
+    assert S.pick_shares(num).set_index("adsh")["shares"].to_dict() == {"A": 120, "B": 50, "C": 7}
+    assert S.prefix("twtr-20171231.xml") == "TWTR"
+    assert S.prefix("d718486d10k_htm.xml") is None
+
+
+def test_segments_and_rename():
+    """AA 停用 20 天后被别家重用 → 拆开；AA 改名 BB 且价格连续 → 接上，复权价连续。"""
+    import stage2_data as S
+    d = pd.bdate_range("2020-01-01", periods=60)
+    aa = pd.Series(10.0, d)
+    aa.iloc[20:40] = np.nan
+    aa.iloc[40:] = 99.0
+    bb = pd.Series(np.nan, d)
+    bb.iloc[20:] = 10.5
+    price = pd.DataFrame({"AA": aa, "BB": bb})
+    close = price.copy()
+    close["BB"] /= 2                                    # BB 后来有分红或拆股，复权系数 0.5
+    w = S.split_segments({"price": price, "close": close, "volume": price * 100})
+    assert [c.split("#")[0] for c in w["price"].columns] == ["AA", "BB", "AA"]
+    ev = pd.DataFrame({"cik": ["1", "1"], "code": ["AA", "BB"]})
+    out, joined = S.stitch_renames(w, ev)
+    assert joined == {"AA": "BB"}
+    r = out["close"]["BB"].pct_change(fill_method=None)
+    assert r.iloc[20] == pytest.approx(0.05) and out["price"]["BB"].notna().all()
+    assert out["price"].filter(like="#").iloc[:, 0].first_valid_index() == d[40]
+
+
+def test_merge_cover():
+    import stage2_data as S
+    f = pd.DataFrame({"adsh": list("abcde"), "cik": ["1"] * 5, "shares": [100.0, np.nan, 100.0, 102.0, 103.0],
+                      "ddate": [20200331.0, np.nan, 20200930.0, 20201231.0, 20210331.0], "tag": ["x"] * 5,
+                      "filed": pd.to_datetime(["2020-05-01", "2020-08-01", "2020-11-01", "2021-02-01", "2021-05-01"])})
+    cover = pd.DataFrame({"adsh": list("abcd"), "cover_date": ["2020-04-20", "2020-07-20", "2020-10-20", "2021-01-20"],
+                          "cover": [101.0, 99.0, 40.0, 102000.0]})
+    m = S.merge_cover(f, cover).set_index("adsh")
+    assert m["shares"].to_dict() == {"a": 101, "b": 99, "c": 100, "d": 102000, "e": 103}
+    # d 单位写错：报表数对不上，screen_shares 拒绝；真的大幅增发连续两次出现则接受
+    u, o = m["shares"].to_numpy(), m["other"].to_numpy(dtype="float64")
+    assert list(S.screen_shares(u, o)) == [True, True, True, False, True]
+    assert list(S.screen_shares(np.array([10.0, 50, 51]), np.full(3, np.nan))) == [True, False, True]
+    ev = pd.DataFrame({"code": ["AXP"] * 5, "cik": ["1", "1", "2", "2", "2"],
+                       "filed": pd.to_datetime(["2020-01-01", "2021-01-01", "2020-02-01", "2020-05-01", "2020-08-01"])})
+    kept = S.one_company_per_code(ev, pd.DataFrame({"ticker": ["AXP"], "cik": [1]}))
+    assert set(kept["cik"]) == {"1"}
+    assert m.loc["a", "ddate"] == pd.Timestamp("2020-04-20") and m.loc["c", "ddate"] == pd.Timestamp("2020-09-30")
+
+
+def test_adjustment_and_reuse():
+    import stage2_data as S
+    d = pd.bdate_range("2020-01-01", periods=6)
+    raw = pd.DataFrame({"SPIN": [10, 10, 8, 8, 8, 8.0], "REV": [1, 1, 10, 10, 10, 10.0],
+                        "DIV": [10, 10, 9.9, 9.9, 9.9, 9.9], "ETF": [10, 10, 180, 180, 180, 180.0]}, d)
+    adj = raw.copy()
+    adj.loc[d[:2], "SPIN"] = 30.0                        # 分拆被错记成并股：−73%
+    adj.loc[d[:2], "REV"] = 10.0                         # 真并股 1:10
+    adj.loc[d[:2], "DIV"] = 9.9                          # 分红
+    w = S.fix_adjustment({"price": raw, "close": adj, "volume": raw})
+    r = w["close"].pct_change(fill_method=None).iloc[2]
+    assert r["SPIN"] == 0 and r["REV"] == pytest.approx(0) and r["DIV"] == pytest.approx(0)
+    f = S.split_factor(raw, adj).iloc[-1]
+    assert f["REV"] == pytest.approx(0.1) and f["SPIN"] == 1 and f["DIV"] == 1
+    w.pop("fixed")
+    assert f"ETF#{d[2].date()}" in S.split_segments(w)["price"].columns

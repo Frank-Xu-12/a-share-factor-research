@@ -82,11 +82,10 @@ def holding_returns(close: pd.DataFrame, dates) -> pd.DataFrame:
     entry = {t: idx[idx.get_loc(t) + 1] for t in dates if idx.get_loc(t) + 1 < len(idx)}
     ts = sorted(entry)
     filled = close.ffill()
-    last = close.apply(pd.Series.last_valid_index)
     out = []
     for t, u in zip(ts[:-1], ts[1:]):
         a, b = entry[t], entry[u]
         out.append(pd.DataFrame({"ret": filled.loc[b] / close.loc[a] - 1,
-                                 "gone": last < b}).assign(date=t, entry=a, exit=b)
+                                 "gone": close.loc[b].isna()}).assign(date=t, entry=a, exit=b)
                    .rename_axis("code").reset_index())
     return pd.concat(out, ignore_index=True).dropna(subset=["ret"])
