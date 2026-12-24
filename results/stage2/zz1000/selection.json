@@ -1,0 +1,26 @@
+{
+  "bench": "zz1000",
+  "is_end": "2023-11-30",
+  "rule": "市值中性后、乘方向的 RankIC NW t >= 2.0",
+  "selected": [
+    "turn20",
+    "rev20",
+    "abturn",
+    "vol20",
+    "illiq",
+    "ep",
+    "bp"
+  ],
+  "direction": {
+    "turn20": -1,
+    "rev20": 1,
+    "abturn": -1,
+    "vol20": -1,
+    "illiq": 1,
+    "ep": 1,
+    "bp": 1
+  },
+  "top_n": 100,
+  "min_factors": 4,
+  "hedge_ratio": "beta"
+}

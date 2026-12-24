@@ -33,14 +33,16 @@ def price_limit(d: pd.DataFrame) -> pd.Series:
 
     - 科创板：20%（ST 也是 20%）
     - 创业板：2020-08-24 起 20%（ST 也是 20%），之前 10%（ST 5%）
-    - 主板：10%，ST 5%（主板 ST 改为 10% 发生在 2026 年，在样本区间之后）
+    - 主板：10%；ST 在 2026-07-06 之前 5%，之后也是 10%
     上市初期、退市整理期首日、恢复上市首日等不设涨跌幅的特殊日子这里不区分，
     这些日子的"涨跌停价"没有意义，用到时要另外排除。
     """
     board = board_of(d["code"])
     st = d["isST"] == 1
     reform = d["date"] >= pd.Timestamp(config.CHINEXT_REFORM_DATE)
-    lim = np.where(st, config.PRICE_LIMIT["st"], config.PRICE_LIMIT["main"])
+    st_reform = d["date"] >= pd.Timestamp(config.MAIN_ST_REFORM_DATE)
+    lim = np.where(st & ~(st_reform & (board == "main")),
+                   config.PRICE_LIMIT["st"], config.PRICE_LIMIT["main"])
     lim = np.where(board == "star", config.PRICE_LIMIT["star"], lim)
     lim = np.where((board == "chinext") & reform, config.PRICE_LIMIT["chinext_new"], lim)
     return pd.Series(lim, index=d.index)

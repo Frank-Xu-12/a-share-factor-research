@@ -62,9 +62,10 @@ PRICE_LIMIT = {
     "star": 0.20,          # 科创板（2019-07-22 开市起即 20%）
     "chinext_old": 0.10,   # 创业板，2020-08-24 之前
     "chinext_new": 0.20,   # 创业板，2020-08-24 及之后
-    "st": 0.05,            # ST / *ST（主板）
+    "st": 0.05,            # ST / *ST（主板），2026-07-06 之前；之后和主板一样为 10%
 }
 CHINEXT_REFORM_DATE = "2020-08-24"
+MAIN_ST_REFORM_DATE = "2026-07-06"
 
 # 是否剔除科创板 CDR（sh.689 开头的存托凭证，不是普通 A 股，股本口径不同）
 EXCLUDE_CDR = True
@@ -131,6 +132,168 @@ STAMP_DUTY_NEW = 0.0005
 STAMP_DUTY_CUT_DATE = "2023-08-28"
 # 成本敏感性：把上面的成本整体乘以这些倍数
 COST_MULTIPLIERS = (0.0, 1.0, 2.0)
+
+# ---------------------------------------------------------------------------
+# 5c. 第二阶段：中证500 对冲多因子
+# ---------------------------------------------------------------------------
+# 下面所有参数都在看样本内结果之前定好，不根据回测结果修改（改了就要在报告里写明）。
+BENCH_INDEX = "sh.000905"          # download_index.py（BaoStock）下载的指数；BaoStock 被封后不再用于主流程
+
+# 两个版本：选股范围、对标指数、对冲用的期货。选股范围用总市值排名近似指数成分股
+# （BaoStock 没有中证1000 成分股，且本机 IP 已被封）：每年 6 月、12 月末，在非 ST、上市满一年、
+# 非 CDR 的在市股票里，按过去 12 个月末总市值的平均值从大到小排名，取 rank 区间，持有到下次调整。
+BENCHMARKS = {
+    # IM 2022-07-22 才上市，之前的月份用同期 IC 合约的基差成本（IC 收益 − 中证500 收益）代替
+    "zz1000": {"name": "中证1000", "index": "sh.000852", "future": "IM", "rank": (801, 1800),
+               "proxy": {"index": "sh.000905", "future": "IC"}},
+    "zz500": {"name": "中证500", "index": "sh.000905", "future": "IC", "rank": (301, 800)},
+}
+MAIN_BENCH = "zz1000"              # 主版本：市值分布诊断显示低换手的多头超额集中在中证1000 区间
+UNIVERSE_REBALANCE_MONTHS = (6, 12)
+UNIVERSE_CAP_AVG_MONTHS = 12
+# 期货交易成本：每次开仓或平仓按名义金额收取（手续费约 0.0023%，其余留给滑点）。每月换一次合约 = 2 次
+FUTURES_COST_PER_SIDE = 0.0002
+
+# 新因子的窗口（交易日）。窗口内只用有成交的日子，有成交日不足 FACTOR_MIN_OBS 记缺失
+VOL_WINDOW = 20                    # vol20：日收益标准差
+ILLIQ_WINDOW = 20                  # illiq：|日收益| / 成交额 的均值（Amihud 2002）
+ABTURN_LONG_WINDOW = 250           # abturn = turn20 / 过去 250 天平均换手（Liu, Stambaugh, Yuan 2019）
+ABTURN_LONG_MIN_OBS = 120          # 长窗口至少要有这么多有成交日
+SIZE_WINDOW = 20                   # 流通股本 = 过去 20 天 volume / (turn/100) 的中位数
+
+# 因子预期方向（事先按文献定好；+1 = 越大越好，-1 = 越小越好）
+STAGE2_DIRECTION = {
+    "turn20": -1,   # 换手率异象
+    "rev20": 1,     # 短期反转（rev20 已取负号）
+    "abturn": -1,   # 异常换手率
+    "vol20": -1,    # 低波动异象
+    "illiq": 1,     # 非流动性溢价
+    "ep": 1,        # 价值：盈利收益率 = 1 / peTTM
+    "bp": 1,        # 价值：账面市值比 = 1 / pbMRQ
+}
+STAGE2_FACTORS = tuple(STAGE2_DIRECTION)
+SIZE_VAR = "size"                  # ln(流通市值)：只做中性化变量，不进合成
+
+# 预处理：每个月在当月样本截面上 缩尾 → 标准化 → 对 size 回归取残差 → 再标准化
+PRE_WINSOR = 0.01
+
+# 因子取舍规则（只用样本内）：中性化后、乘上方向的 RankIC，Newey-West t < 这个值就不进合成
+SELECT_MIN_NW_T = 2.0
+# 合成：入选因子等权平均；一只股票至少要有这么多个（入选的）因子不缺失才参与排名
+COMPOSITE_MIN_FACTORS = 4          # 入选因子少于 4 个时，自动降为"全部入选因子"的数量
+
+# 组合
+TOP_N = 100                        # 主结果：成分股内选合成得分最高的 100 只，等权
+TOP_N_ALT = (50,)                  # 敏感性
+# 主结果用中金所真实合约价格对冲（含基差收敛、换月）。期货上市前的月份用代理品种的同期基差
+# （见 BENCHMARKS 的 proxy），连代理也没有时用"指数收益 + MAIN_DISCOUNT/12"。
+# 另给"指数收益 + 固定年化贴水"三档作敏感性
+HEDGE_DISCOUNTS = (0.0, 0.05, 0.10)
+MAIN_DISCOUNT = 0.05               # 连代理期货也没有时用这一档
+# 对冲比例：每月按持仓股票过去 BETA_WINDOW 个交易日对基准指数的 beta 的等权平均定空单比例
+# （2026-12-20 看到样本内结果后加的：组合 beta 约 0.68，1:1 对冲空多了，指数大涨时对冲版大亏）。
+# 改成 1.0 就是原来的 1:1 对冲；报告里两种都给
+HEDGE_RATIO = "beta"
+BETA_WINDOW = 250
+BETA_MIN_OBS = 120
+# 实际资金占用：股票仓位占总资金的比例（其余留作期货保证金和风险准备金，按收益 0 计）
+STOCK_WEIGHT = 0.8
+
+# 样本内 / 样本外：按信号月（调仓日）划分，信号月 <= IS_END 的为样本内。
+# 2023-11 的信号持有到 2023-12 月末（均价口径在 2024 年第一个交易日卖出），
+# 2023-12 的信号收益落在 2024-01，归样本外
+IS_END = "2023-11-30"
+
+# ---------------------------------------------------------------------------
+# 5d. 第三轮：盈利与质量因子、对冲做法（规则见 docs/stage3_preregistration.md，不看结果改参数）
+# ---------------------------------------------------------------------------
+STAGE3_NEW_DIRECTION = {
+    "dep": 1,       # 单季净利润同比变化额 / 总市值
+    "sue": 1,       # 单季净利润同比变化额 / 它过去 8 个季度的标准差
+    "roe": 1,       # 最近四个季度净利润 / 账面净资产
+    "droe": 1,      # roeAvg 同比变化
+    "dgpm": 1,      # 毛利率同比变化
+}
+STAGE3_DIRECTION = {**STAGE2_DIRECTION, **STAGE3_NEW_DIRECTION}
+# 合成时先组内等权、再组间等权，避免高度相关的换手、波动类因子占大半权重
+STAGE3_GROUPS = {
+    "流动性": ("turn20", "abturn", "illiq"),
+    "波动": ("vol20",),
+    "反转": ("rev20",),
+    "价值": ("ep", "bp"),
+    "盈利变化": ("dep", "sue"),
+    "质量": ("roe", "droe", "dgpm"),
+}
+STAGE3_EITHER = ("dep", "sue")     # 同一想法的两种写法，都过线只留 t 值大的一个
+STAGE3_MIN_NW_T = 3.0
+SUE_WINDOW = 8                     # 季度数（含当季）
+SUE_MIN_OBS = 4
+REPORT_MAX_AGE_DAYS = 270          # 最新一期财报的报告期距信号日超过这么多天，视为没有可用财报
+# 对冲做法：variety 用哪个期货；quarter 只用季月合约；cut 信号日年化贴水超过它时空单减半
+STAGE3_HEDGES = {
+    "H0": {"variety": "main", "quarter": False, "cut": None, "name": "最近合约（对照）"},
+    "H1": {"variety": "main", "quarter": True, "cut": None, "name": "季月合约"},
+    "H2": {"variety": "IC", "quarter": False, "cut": None, "name": "全程用 IC 对冲"},
+    "H3": {"variety": "main", "quarter": False, "cut": 0.10, "name": "贴水超过 10% 时空单减半"},
+    "H4": {"variety": "main", "quarter": False, "cut": 0.15, "name": "贴水超过 15% 时空单减半"},
+}
+HEDGE_CUT_MULT = 0.5
+HEDGE_MIN_SHARPE_GAIN = 0.2        # 夏普至少比 H0 高这么多、且回撤不更深，才替换 H0
+
+# ---------------------------------------------------------------------------
+# 5e. 第四轮：机器学习选股（规则见 docs/stage4_preregistration.md，参数不根据结果修改）
+# ---------------------------------------------------------------------------
+ML_FIRST_TEST_YEAR = 2020          # 之前的月份只用来训练
+ML_VALID_MONTHS = 12               # 可用月份里最后 12 个月只给 LightGBM 决定何时停止训练
+ML_SEEDS = (0, 1, 2, 3, 4)         # 5 个随机种子的预测取平均
+ML_LABEL_WINSOR = 0.01
+# 照抄 Qlib 公开示例 workflow_config_lightgbm_Alpha158.yaml，不做搜索；
+# 轮数和提前停止照抄 Qlib LGBModel 的默认值
+ML_LGB_PARAMS = {
+    "objective": "mse", "colsample_bytree": 0.8879, "learning_rate": 0.2, "subsample": 0.8789,
+    "lambda_l1": 205.6999, "lambda_l2": 580.9768, "max_depth": 8, "num_leaves": 210,
+}
+ML_LGB_ROUNDS = 1000
+ML_LGB_EARLY_STOP = 50
+# 特征：第二阶段 7 个 + 第三轮 5 个财务因子 + 下面这些（定义见 src/factors_ml.py）
+ML_NEW_FEATURES = (
+    "rev5", "mom60", "mom250", "high250", "turn5r", "turncv20", "amtstd20", "max20", "skew20",
+    "vol60", "ivol60", "range20", "clv20", "onret20", "idret20", "vwapdev20", "pvcorr20",
+    "sp", "cfp", "beta",
+)
+ML_FEATURES = tuple(STAGE2_DIRECTION) + tuple(STAGE3_NEW_DIRECTION) + ML_NEW_FEATURES
+ML_MIN_SHARPE_GAIN = 0.2           # 超额夏普至少比等权合成高这么多
+ML_MIN_DIFF_T = 2.0                # 且每月超额之差的 Newey-West t 不低于这个值
+ML_HEDGES = ("H0", "H3")           # H0 主结果；H3 是第三轮按规则选出的做法，只作参考
+
+# ---------------------------------------------------------------------------
+# 5f. 第五轮：多资产风险平价与跨期价差（规则见 docs/stage5_preregistration.md）
+# ---------------------------------------------------------------------------
+S5_COV_WINDOW = 252                # 协方差、C1 波动率的窗口（交易日）
+S5_COMMODITIES = {                 # 品种：可持有的合约月份
+    "M": (1, 5, 9), "CU": tuple(range(1, 13)), "TA": (1, 5, 9)}
+S5_EXCHANGE = {"CU": "SHFE", "TA": "CZCE"}   # 逐日下载；豆粕读大商所年度文件
+S5_EXCHANGE_END = "2019-09-30"     # 商品期货：到这天为止用交易所官网，之后用新浪
+S5_COST = {"equity_index": 0.0005, "equity_stock": COST_PER_SIDE, "bond": 0.0002, "gold": 0.0002,
+           "commodity": 0.0002, "future": 0.0002}
+S5_BOND_NOW = 0.015                # 情景：国债平均收益改成每年 1.5%
+S5_SPREAD_INDEX = {"IF": "sh.000300", "IH": "sh.000016", "IC": "sh.000905", "IM": "sh.000852"}
+S5_MULTIPLIER = {"IF": 300, "IH": 300, "IC": 200, "IM": 200}      # 合约乘数（元/点）
+S5_MIN_DAYS = 10                   # 剩余天数不足的合约不参与
+S5_SPREAD_COSTS = (0.0002, 0.0001, 0.0004)    # 第一个是主结果
+S5_MIN_SHARPE_GAIN = 0.2
+S5_TARGET_SHARPE, S5_TARGET_MDD = 1.0, 0.15
+
+# ---------------------------------------------------------------------------
+# 5g. 模拟盘（规则见 docs/paper_trading.md）
+# ---------------------------------------------------------------------------
+PAPER_FIRST_SIGNAL = "2026-12-31"
+PAPER_NEW_DATA = "2026-12-01"      # 从这天起的个股日线由模拟盘程序下载；2026-11 及以前用留出数据
+PAPER_HISTORY_MONTHS = 20          # 每次读取信号日之前多少个月：够算 250 日换手、252 日协方差、12 个月平均市值
+PAPER_CONTRACT_MONTHS = 6          # 未来几个月交割的商品合约必须下载成功（主力合约都在这个范围内）
+PAPER_ETF = {"bond": ("511260",), "commodity": ("159985", "159980", "159981")}   # ETF 版；黄金本来就是 ETF
+PAPER_ETF_PAUSE = 30               # 东方财富的 ETF 接口请求密了会临时限流
+PAPER_PAUSE = 0.5                  # 股本逐只查询的间隔（秒），避免请求过密
 
 # ---------------------------------------------------------------------------
 # 6. 数据路径
