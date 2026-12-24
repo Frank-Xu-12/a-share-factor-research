@@ -41,13 +41,6 @@ NAMES = {"A1": "风险平价，股票=指数", "A2": "风险平价，股票=IM �
 ANN = np.sqrt(12)
 
 
-def series(path: Path, col: str, cal: pd.DatetimeIndex) -> pd.Series:
-    """读一列价格，对齐到 A 股交易日；个别缺失的日子沿用前一天，变动并入下一天。"""
-    df = pd.read_parquet(path)
-    s = pd.Series(pd.to_numeric(df[col], errors="coerce").to_numpy(), index=pd.to_datetime(df["date"]))
-    return s.sort_index().reindex(cal, method="ffill")
-
-
 def summary(key: str, r: pd.Series, excess: pd.Series) -> dict:
     """excess：用来算夏普的序列（A 扣无风险利率，B 不扣）。"""
     s = stage2.perf(r)
@@ -74,25 +67,17 @@ def load_a(raw: Path, stage3_csv: Path):
     me = pd.DatetimeIndex(me[(me >= FIRST_SIGNAL) & (me <= LAST_DEV_SIGNAL)])
     periods = pd.DataFrame({"b": [ma.next_day(cal, t) for t in me[:-1]],
                             "s": [ma.next_day(cal, t) for t in me[1:]]}, index=me[:-1])
-    com = pd.read_parquet(m / "commodity.parquet")
-    com["v"] = com["symbol"].str[:-4]
-    parts, held = {}, {}
-    for v in config.S5_COMMODITIES:
-        parts[v], held[v] = ma.commodity_returns(com[com["v"] == v].drop(columns="v"), cal)
-    total, clean = series(m / "bond.parquet", "total", cal), series(m / "bond.parquet", "clean", cal)
-    daily = pd.DataFrame({
-        "equity": idx.set_index("date")["close"].pct_change(),
-        "bond": total.pct_change(), "gold": series(m / "gold.parquet", "close", cal).pct_change(),
-        "commodity": pd.DataFrame(parts).mean(axis=1, skipna=False)})
+    daily, parts, held = ma.asset_daily(m, idx)
+    clean = ma.series(m / "bond.parquet", "clean", cal)
     r = ma.period_returns(daily.fillna(0.0), periods)
     clean_r = ma.period_returns(clean.pct_change().fillna(0.0).to_frame("clean"), periods)["clean"]
     csv = pd.read_csv(stage3_csv, encoding="utf-8-sig", index_col=0, parse_dates=True)
     equity = {"A1": stage2.index_period_returns(idx, me)["idx_vwap"],
               "A2": stage3.hedge_leg(config.STAGE3_HEDGES["H0"], raw, "zz1000", me)["fut"],
               "A3": csv[STOCK_COL]}
-    y1 = series(m / "rf.parquet", "y1", cal)
+    y1 = ma.series(m / "rf.parquet", "y1", cal)
     rf = y1.loc[periods.index] * (periods["s"] - periods["b"]).dt.days / 365
-    return cal, me, periods, daily, r, equity, clean_r, rf, pd.DataFrame(held), pd.DataFrame(parts)
+    return cal, me, periods, daily, r, equity, clean_r, rf, held, parts
 
 
 def main(argv=None) -> int:
