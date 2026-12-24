@@ -21,7 +21,7 @@
 1. **分组之间几乎没有收益差。** turn21 最低换手组每月平均 0.92%，最高组 0.97%。A 股单因子里两端差距很明显。
 2. **剥掉风险后，方向是反的。** turn21_res 显著为负：风险相近的大股票里，换手高的后来反而涨得更好。
    这是跑完才看到的，不能马上反过来做，只能作为以后单独登记的假设。
-3. **2020 年一年亏 35%。** 高换手股票（NVAX、TSLA、ETSY 等）当年暴涨，做空它们亏损很大。
+3. **2020 年一年亏 28%。** 高换手股票（NVAX、TSLA、ETSY 等）当年暴涨，做空它们亏损很大。
 4. **成本不是主因。** turn21 每年交易成本 1.6%、借券费 0.5%，扣费前就已经接近 0。
 
 第一轮的线索（std_turn 剔除大盘后每月 +0.60%）在这里没有重现。turn21 对冲后仍剩 −0.24 的 beta，
@@ -65,3 +65,5 @@ python us/alpaca_bars.py extra.txt  # 补下载这些代码
 python us/stage2_check.py           # 数据检查
 python us/run_stage2.py dev         # 开发段
 ```
+
+三轮美股的测试（用构造数据，不需要网络）：`pip install pytest`，然后 `python -m pytest tests/test_us_composite.py tests/test_us_stage2.py tests/test_us_stage3.py`。
